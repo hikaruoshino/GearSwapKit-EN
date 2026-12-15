@@ -1,9 +1,7 @@
 # -*- coding: utf-8 -*-
 """Adds up gear Fast Cast (%) from Windower's res (used to time the PLD 3-stage swap).
 
-- Gear stats: "Fast Cast"+N% in the English description in res/item_descriptions.lua  (name -> ID via res/items.lua)
-- Augments: '"Fast Cast"+N' in the export's augments
-When several versions share a name (e.g. Lv75 and Lv99), the larger value is used. res is only read.
+Compare both descriptions and count only verified wearer bonuses and augments.
 """
 import os
 import re
@@ -13,11 +11,41 @@ from i18n import L
 
 _ITEM = re.compile(r'^\s*\[(\d+)\]\s*=\s*\{id=\d+,en="((?:[^"\\]|\\.)*)",ja="((?:[^"\\]|\\.)*)"')
 _DESC = re.compile(r'^\s*\[(\d+)\]\s*=\s*\{id=\d+,en="((?:[^"\\]|\\.)*)"')
-_FC_DESC = re.compile(r'(?:\\")?Fast Cast(?:\\")?\s*\+(\d+)%')
-# Wording with no number (e.g. Orunmila's Torque: Increases "Fast Cast" effect). The value is unknown, so the UI flags it
-_FC_RANGE = re.compile(r'Fast Cast(?:\\")?\s*\+\s*\d+\s*%?\s*[~〜–−-]\s*\d+\s*%')
-_FC_VAGUE = re.compile(r'(?:Increases|Enhances) (?:\\")?Fast Cast(?:\\")? effect')
-_FC_AUG = re.compile(r'"Fast Cast"\s*\+(\d+)')
+_FC = re.compile(r'(?:fast\s*cast|ファストキャスト)"?\s*([+-]\s*\d+)?\s*(%?)', re.I)
+_OTHER = re.compile(r'(?:automaton|pet|avatar|wyvern|trust|sphere|オートマトン|ペット|召喚獣|飛竜|フェイス|発動スフィア)\s*:$', re.I)
+_EAR = re.compile(r'(right ear|left ear|右耳|左耳)\s*:$', re.I)
+
+
+def _bonus(text, slot, augment=False):
+    # Match scope before each bonus across lines, never a later pet effect.
+    text = unicodedata.normalize("NFKC", text).replace(r'\"', '"').replace(r'\n', ' ').lower()
+    total, unknown = 0, False
+    for match in _FC.finditer(text):
+        before = re.sub(r'\b(?:def|dmg|delay):\s*\d+', '', text[:match.start()])
+        prefix = before[:before.rfind(':') + 1]
+        if _OTHER.search(prefix):
+            continue
+        ear = _EAR.search(prefix)
+        if ear:
+            if slot not in ("right_ear", "left_ear"):
+                unknown = True
+                continue
+            if (ear[1] in ("right ear", "右耳")) != (slot == "right_ear"):
+                continue
+        elif prefix:
+            unknown = True
+            continue
+        tail = text[match.end():].lstrip()
+        if not match[1] or re.match(r'[~〜–−-]\s*\d|\.\d', tail):
+            unknown = True
+        elif augment and (before.strip(' "') or tail):
+            unknown = True
+        elif not augment and not match[2] and tail and not tail.startswith('"'):
+            unknown = True
+        else:
+            total += int(re.sub(r'\s+', '', match[1]))
+    return total, unknown
+
 
 # Values for gear whose description has no number (Increases "Fast Cast" effect, etc.).
 # Orunmila's Torque = +5%: confirmed from the gap between the author's PLD FC set total (sets.precast.FC.value = 69) and the other gear's 64% (2026-10-26)
@@ -76,56 +104,50 @@ def _tables(res_dir):
                 ids.setdefault(nm, []).append(int(m.group(1)))
     fc, described = {}, set()
     for line in _read(os.path.join(res_dir, "item_descriptions.lua")).splitlines():
-        m = _DESC.match(line)
+        m = _ITEM.match(line) or _DESC.match(line)
         if m:
-            described.add(int(m.group(1)))
-            desc = unicodedata.normalize("NFKC", m.group(2))
-            f = _FC_DESC.search(desc)
-            if _FC_RANGE.search(desc):
-                fc[int(m.group(1))] = None
-            elif f:
-                fc[int(m.group(1))] = int(f.group(1))
-            elif _FC_VAGUE.search(m.group(2)):
-                fc[int(m.group(1))] = None
+            number = int(m[1])
+            described.add(number)
+            texts = m.groups()[1:]
+            if any(_FC.search(t) for t in texts):
+                fc[number] = texts
     if not ids or not fc:
         raise ValueError(L("装備名またはFC説明を読み取れません: ", "Cannot parse item names or Fast Cast descriptions: ") + str(res_dir))
     _cache[res_dir] = (ids, fc, described)
     return _cache[res_dir]
 
 
-def item_fast_cast(res_dir, item):
-    """Fast Cast of one piece of gear (export_parser.Item). Returns (base stat + augment %, whether its description has Fast Cast with no number)."""
+def item_fast_cast(res_dir, item, slot=None):
+    # Use the destination slot. Flag conflicting descriptions and ambiguous names.
+    slot = slot or item.slot
     key = _normalized(item.name)
-    if key in _EARRING and not res_dir:
-        return 2, False
     if key.replace(" ", "") in ("フィフォレケープ+1", "fifolletcape+1"):
         return _cape_fc(item.spec)
-    total = 0 if key in _EARRING else sum(int(x) for x in _FC_AUG.findall(item.raw or ""))
-    vague = False
-    if res_dir:
-        ids, fc, described = _tables(res_dir)
-        name = (item.name or "").strip()
-        if key in _EARRING:
-            name = "ロケイシャスピアス"
-        found = ids.get(name) or ids.get(name.lower()) or []
-        vague = not found or any(i not in described for i in found)
-        vals = [fc[i] for i in found if i in fc]
-        nums = [v for v in vals if v is not None]
-        known = KNOWN_VAGUE.get(name, KNOWN_VAGUE.get(name.lower()))
-        if nums:
-            total += max(nums)
-        elif key in _EARRING:
-            total += 2
-        elif known is not None:
-            total += known
-        elif vals:
-            vague = True
-    return total, vague
+    total, vague = 0, False
+    if key not in _EARRING:
+        for text in [*item.spec.get("augments", []), item.spec.get("augment", "")]:
+            value, unknown = _bonus(text, slot, augment=True)
+            total += value
+            vague |= unknown
+    if not res_dir:
+        return (2, False) if key in _EARRING else (total, vague)
+    ids, fc, described = _tables(res_dir)
+    name = "ロケイシャスピアス" if key in _EARRING else item.name.strip()
+    found = ids.get(name) or ids.get(name.lower()) or []
+    if not found or any(i not in described for i in found):
+        return total, True
+    values = {_bonus(text, slot) for i in found for text in fc.get(i, ("",))}
+    if len(values) != 1:
+        return total, True
+    value, unknown = values.pop()
+    known = 2 if key in _EARRING else KNOWN_VAGUE.get(name.lower())
+    if known is not None and not value:
+        value, unknown = known, False
+    return total + value, vague or unknown
 
 
 FC_CAP = 80          # Fast Cast cap (gear and traits combined)
 MAIN_RDM_FC = 38     # Red Mage (main) trait + Job Points (same value as the author's PLD.lua)
-SUB_RDM_FC = 15      # /RDM trait (20 at Master Level 30+)
 
 
 def advice(total, job):
@@ -145,22 +167,20 @@ def advice(total, job):
                  % (FC_CAP, total - FC_CAP),
                  "Your gear alone is %d%% over the %d%% cap. That extra is wasted, so those slots could go to other stats."
                  % (total - FC_CAP, FC_CAP))
-    if total + SUB_RDM_FC > FC_CAP:
-        return L("サポ赤にすると、特性 %d%% (マスターレベル 30 以上は 20%%) が足されて %d%% 以上になり、上限 %d%% を超えます。"
-                 "サポ赤で使うなら、%d%% 分はほかの性能の装備に替えられます。"
-                 % (SUB_RDM_FC, total + SUB_RDM_FC, FC_CAP, total + SUB_RDM_FC - FC_CAP),
-                 "With /RDM, the subjob trait adds %d%% (20%% at Master Level 30+), putting you at %d%% or more, over the %d%% cap. "
-                 "If you play /RDM, you can spare %d%% of Fast Cast for other stats."
-                 % (SUB_RDM_FC, total + SUB_RDM_FC, FC_CAP, total + SUB_RDM_FC - FC_CAP))
+    if total + 20 > FC_CAP:
+        return L("サポ赤にすると、サポートジョブのレベルによって上限80%%を超える場合があります。"
+                 "Lv15～34は%d%%、Lv35～54は%d%%、Lv55以上は%d%%です。",
+                 "With /RDM you may exceed the 80%% cap. Totals at subjob levels 15-34, 35-54 and 55+ are %d%%, %d%% and %d%%.") % (
+                     total + 10, total + 15, total + 20)
     return ""
 
 
 def set_fast_cast(res_dir, items):
     """Total Fast Cast (%) of a set ({slot: Item}).
-    Returns (total, [(slot, name, value)] for values above 0, [names] of Fast Cast gear with unknown values)."""
+    Returns (total, [(slot, name, value)] for nonzero values, [names] of Fast Cast gear with unknown values)."""
     rows, unknown = [], []
     for slot, it in (items or {}).items():
-        v, vague = item_fast_cast(res_dir, it)
+        v, vague = item_fast_cast(res_dir, it, slot)
         if v:
             rows.append((slot, it.name, v))
         if vague:

@@ -902,7 +902,6 @@ PHALANX_SET = "sets.midcast['Phalanx']"     # Phalanx spell (also swaps to a swo
 # Sets for Phalanx and Phalanx II (Red Mage). Both swap sword and shield, then swap back after casting
 PHALANX_SETS = (PHALANX_SET, "sets.midcast['Phalanx II']")
 PLD_LAND_ADJUST = 0.30     # How many seconds before the spell lands to switch to landing gear (measured in the author's PLD.lua: 0.30 s, 10/10)
-PLD_SUB_RDM_FC = 15        # Fast Cast trait from /RDM (%)
 
 
 def pld_base(path, emitted):
@@ -950,38 +949,73 @@ def pld_blocks(emitted, three_stage=False, fast_cast=0):
         out["init_tail"] = init + [""]
     out["toggles"] = [t for t in PLD_TOGGLES if t[2] in emitted]
     if three_stage and "sets.midcast.interruption" in emitted:
-        fc = max(0, min(80, int(fast_cast or 0)))
+        if type(fast_cast) is not int or not -10 <= fast_cast <= 999:
+            raise ValueError(L("装備FCの値が不正です。", "Invalid gear Fast Cast value."))
         out["top"] = [
             L("-- 3 段階の着替え: 詠唱の開始 = ファストキャスト → 詠唱中 = 詠唱中断 → 着弾の直前 = その魔法の装備 (ケアルなど)",
               "-- 3-stage swap: precast = fast cast -> midcast = spell interruption -> just before landing = the spell's own set (Cure, etc.)"),
             L("-- 着弾の時刻は、ファストキャストから計算します。装備のファストキャストが変わったら fast_cast を直してください。",
               "-- Landing time is estimated from fast cast. Update fast_cast if your gear's fast cast changes."),
-            L("local fast_cast = %d        -- 装備のファストキャスト (%%)。サポ赤のときは、特性の %d%% を足します" % (fc, PLD_SUB_RDM_FC),
-              "local fast_cast = %d        -- fast cast from gear (%%); +%d%% is added automatically with /RDM" % (fc, PLD_SUB_RDM_FC)),
+            L("local fast_cast = %d        -- 装備の合計 (%%)。サポ赤の特性と上限は詠唱ごとに反映" % fast_cast,
+              "local fast_cast = %d        -- gear total (%%), before the /RDM trait and cap" % fast_cast),
             L("local land_adjust = %.2f     -- 着弾の何秒前に替えるか (短いと間に合いません。//gs c landadjust 0.4 で変更)" % PLD_LAND_ADJUST,
               "local land_adjust = %.2f     -- seconds before landing to swap (too short and it misses; change with //gs c landadjust 0.4)" % PLD_LAND_ADJUST),
             "local land_set = nil",
+            "local land_id = 0",
+            L("-- gs reload で作り直されない GearSwap 本体に、読み込み回数だけを記録します。",
+              "-- Keep only the load counter in GearSwap, which survives gs reload."),
+            "local land_generation",
+            "if type(gearswap) == 'table' then",
+            "    local n = gearswap.__gearswapkit_pld_generation",
+            "    if n == nil or (type(n) == 'number' and n >= 1 and n % 1 == 0 and n < 2147483647) then",
+            "        gearswap.__gearswapkit_pld_generation = (n or 0) + 1",
+            "        land_generation = tostring(gearswap.__gearswapkit_pld_generation)",
+            "    end",
+            "end",
             ""]
         out["post_midcast"] = [     # Three-stage mode always wears Spell Interruption gear whether or not a set exists, so replace the line above
             L("    -- 3 段階の着替え: いまの装備 (その魔法の装備) を覚えて、詠唱中断の装備に替え、着弾の直前に戻す",
               "    -- 3-stage swap: remember the spell's set, switch to interruption gear, swap back just before landing"),
             "    if spell.action_type == 'Magic' then",
-            "        land_set = get_midcast_set(spell, spellMap)",
-            "        equip(sets.midcast.interruption)",
-            ("        local fc = fast_cast + ((player.sub_job == 'RDM'%s) and %d or 0)"
-             % ("" if is_en() else " or player.sub_job == '赤'", PLD_SUB_RDM_FC)),
-            "        if fc > 80 then fc = 80 end",
-            "        local wait = (spell.cast_time or 2.5) * (1 - fc / 100) - land_adjust",
-            "        if wait < 0.05 then wait = 0.05 end",
-            "        send_command('wait ' .. string.format('%.2f', wait) .. '; gs c land')",
+            "        land_set = nil",
+            "        local job, lv = player.sub_job_id, player.sub_job_level",
+            "        if not land_generation then",
+            L("            add_to_chat(123, '3段階の着替えを中止。GearSwapの読み込み回数を確認できません。')",
+              "            add_to_chat(123, '3-stage swap skipped: invalid GearSwap load counter.')"),
+            "        elseif type(job) ~= 'number' or job % 1 ~= 0 or job < 0 or job > 22 then",
+            L("            add_to_chat(123, '3段階の着替えを中止。サポートジョブIDが不明です。')",
+              "            add_to_chat(123, '3-stage swap skipped: unknown subjob ID.')"),
+            "        elseif job == 5 and (type(lv) ~= 'number' or lv % 1 ~= 0 or lv < 1 or lv > 59) then",
+            L("            add_to_chat(123, '3段階の着替えを中止。サポ赤のレベルが不明です。')",
+              "            add_to_chat(123, '3-stage swap skipped: unknown /RDM level.')"),
+            "        elseif type(spell.cast_time) ~= 'number' or not (spell.cast_time >= 0 and spell.cast_time < math.huge) then",
+            L("            add_to_chat(123, '3段階の着替えを中止。詠唱時間が不明です。')",
+              "            add_to_chat(123, '3-stage swap skipped: unknown cast time.')"),
+            "        else",
+            "            local fc = fast_cast",
+            "            if job == 5 then",
+            "                if lv >= 55 then fc = fc + 20",
+            "                elseif lv >= 35 then fc = fc + 15",
+            "                elseif lv >= 15 then fc = fc + 10 end",
+            "            end",
+            "            if fc > 80 then fc = 80 end",
+            "            local wait = spell.cast_time * (1 - fc / 100) - land_adjust",
+            "            if wait < 0.05 then wait = 0.05 end",
+            "            land_id = land_id + 1",
+            "            land_set = get_midcast_set(spell, spellMap)",
+            "            equip(sets.midcast.interruption)",
+            "            send_command('wait ' .. string.format('%.2f', wait) .. '; gs c land ' .. land_generation .. ' ' .. land_id)",
+            "        end",
             "    end"]
         out["aftercast"] = ["    land_set = nil"]
         out["cmds"] = [
-            L("    -- //gs c land: 着弾の直前に、その魔法の装備に替えます (3 段階の着替えの最後。まだ詠唱中のときだけ)",
-              "    -- //gs c land: swap to the spell's set just before it lands (last stage; only while still casting)"),
+            L("    -- 中断した詠唱の予約が届いても、次の着弾装備は使わずに残します。",
+              "    -- A delayed command from an interrupted cast must leave the next swap intact."),
             "    if cmdParams[1] == 'land' then",
-            "        if land_set and midaction() then equip(land_set) end",
-            "        land_set = nil",
+            "        if land_set and cmdParams[2] == land_generation and cmdParams[3] == tostring(land_id) and not cmdParams[4] then",
+            "            if midaction() then equip(land_set) end",
+            "            land_set = nil",
+            "        end",
             "        eventArgs.handled = true",
             "        return",
             "    end",

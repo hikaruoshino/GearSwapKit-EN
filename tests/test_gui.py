@@ -409,7 +409,7 @@ with patch.object(A.messagebox, "showerror") as err, patch.object(A.messagebox, 
     gui.make_lua()
     check(err.called and "未確定" in err.call_args.args[1] and warn.called and not write.called, "初期0ではプレビュー・書出しを拒否")
 entry = gui.fc_entry
-for text in ("52%", "40", "0"):
+for text in ("52%", "124%", "107", "40", "0"):
     entry.delete(0, "end")
     for char in text:
         entry.insert("insert", char)
@@ -417,6 +417,17 @@ for text in ("52%", "40", "0"):
     check(entry.get() == text.rstrip("%") and pr.fast_cast == int(text.rstrip("%")) and pr.fc_state == "manual",
           "FCの1文字入力と置換 " + text)
 check("local fast_cast = 0 " in pr.to_lua(), "手入力0は出力可能")
+pr.assign("sets.precast.FC", EP.parse_equipped_set('sets.exported={left_ring="メネロスリング",legs="ＰＩチュリダル+3"}'))
+gui.calc_fast_cast()
+check(entry.get() == "-10" and "local fast_cast = -10 " in type(pr).from_json(pr.to_json()).to_lua(), "負数の計算・保存・Lua出力")
+pr.assign("sets.precast.FC", EP.parse_equipped_set('sets.exported={feet="リーガルパンプス"}'))
+gui.calc_fast_cast()
+check(entry.get() == "3" and not pr.fc_confirmed and "未確定" in gui.status.cget("text"), "固定分と条件付きFCを区別")
+entry.delete(0, "end")
+for char in "-2":
+    entry.insert("insert", char)
+gui.calc_fast_cast()
+check(pr.fc_state == "manual" and pr.fast_cast == -2 and entry.get() == "-2", "手入力の補正を維持")
 pr.assign("sets.precast.FC", EP.parse_equipped_set('sets.exported={ammo="石つぶて"}'))
 gui.calc_fast_cast()
 check(pr.fc_state == "auto" and "local fast_cast = 0 " in pr.to_lua(), "装備から確認した0は出力可能")
@@ -474,6 +485,38 @@ gui.fc_var.set("7")
 check("local fast_cast = 7 " in pr.to_lua() and "タンモガイ" in pr.to_lua(), "確認した共通値を出力")
 gui.weapons_var.set(False)
 gui.on_weapons()
+from pathlib import Path
+slots = "main sub range ammo head body hands legs feet neck waist left_ear right_ear left_ring right_ring back".split()
+names = {int(m[1]): m[3] for line in (Path(ENV.RES) / "items.lua").read_text(encoding="utf-8").splitlines()
+         if (m := A.FCALC._ITEM.match(line))}
+for job, total, ids in (
+        ("RDM", 124, [21627,21637,None,22252,23379,23469,28021,23722,27383,28354,26354,26088,25446,26225,26194,None]),
+        ("PLD", 107, [21637,21635,None,22252,26679,23448,27135,24146,23694,10394,None,14812,28494,26225,26194,26252])):
+    gear = {}
+    for slot, item in zip(slots, ids):
+        if item is None:
+            continue
+        raw = '"%s"' % names[item]
+        bonus = {26679: 4, 27135: 2, 26252: 10}.get(item)
+        if bonus:
+            raw = '''{name=%s,augments={'"Fast Cast"+%d'}}''' % (raw, bonus)
+        gear[slot] = EP.Item(slot, names[item], raw)
+    test = gui.project = type(restored)(job)
+    test.include_weapons = True
+    test.assign("sets.precast.FC", gear)
+    if job == "PLD":
+        test.assign("sets.midcast.interruption", EP.parse_equipped_set('sets.exported={head="test"}'))
+        test.set_three_stage(True)
+    gui.refresh(select="sets.precast.FC")
+    gui.calc_fast_cast()
+    for state in ("auto", "manual"):
+        if state == "manual":
+            gui.fc_var.set(str(total) + "%")
+        copy_fc = type(test).from_json(test.to_json())
+        check(entry.get() == str(total) and (copy_fc.fast_cast, copy_fc.fc_state) == (total, state),
+              job + state + gui.status.cget("text"))
+        if job == "PLD" and copy_fc.fc_confirmed:
+            check("local fast_cast = 107 " in copy_fc.to_lua(), "PLD 107")
 gui.project = restored
 gui.refresh(select="sets.precast.FC")
 

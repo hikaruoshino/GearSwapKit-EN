@@ -60,6 +60,59 @@ class ShotTest(unittest.TestCase):
 
 
 class FastCastTest(unittest.TestCase):
+    @unittest.skipUnless(Path(_env.RES, "items.lua").is_file(), "Windower res が必要")
+    def test_owner_and_conditions(self):
+        for name in ("ＰＩチュリダル+3", "Pitre Churidars +3", "ピトルチュリダル", "ＰＩチュリダル+1",
+                     "ＰＩチュリダル+2", "ＰＩチュリダル+4", "ＰＮチュリダル+2", "ウッコサッシュ", "ヘカカラシリス"):
+            self.assertEqual(fastcast.item_fast_cast(_env.RES, ep.Item("legs", "", '"%s"' % name)), (0, False), name)
+        for name, expected in (("ニビルスタッフ", (4, False)), ("ブンジハット", (10, False)),
+                               ("グリオアヴァール", (4, False)), ("リーガルパンプス", (3, True)),
+                               ("リーガルパンプス+1", (4, True)), ("賢者の杖", (20, False)),
+                               ("フヴェルゲルミル", (0, True)), ("メネロスリング", (-10, False)),
+                               ("龍脈の外套", (0, True)), ("ジャリリング", (0, True)),
+                               ("ヘルボルガレア", (0, True)), ("ハイドレマスク", (0, True)),
+                               ("アンガティルベレー", (0, True))):
+            self.assertEqual(fastcast.item_fast_cast(_env.RES, ep.Item("main", "", '"%s"' % name)), expected, name)
+        for suffix, bonus in (("", 7), ("+1", 8), ("+2", 9)):
+            it = ep.Item("right_ear", "", '"レサジーピアス%s"' % suffix)
+            for slot, want in (("right_ear", bonus), ("left_ear", 0)):
+                self.assertEqual(fastcast.set_fast_cast(_env.RES, {slot: it})[0::2], (want, []))
+        items = ep.parse_equipped_set("""sets.exported={ear1="ロケイシャスピアス",ear2="レサジーピアス+2",
+            legs="ＰＩチュリダル+3",left_ring="メネロスリング",back={name="フィフォレケープ+1",augments={'Rank:15'}}}""")
+        total, rows, unknown = fastcast.set_fast_cast(_env.RES, items)
+        self.assertEqual((total, unknown), (11, []))
+        self.assertIn(("left_ring", "メネロスリング", -10), rows)
+
+    def test_fc_scope(self):
+        for raw, expected in ((r'\"Fast Cast\"+4%\nPet: \"Fast Cast\"+7%', (4, False)),
+                              ('ファストキャスト＋５％ 召喚獣：ファストキャスト＋８％', (5, False)),
+                              ('Automaton: Accuracy+40 Fast Cast+10%', (0, False)),
+                              ('Fast Cast+5% Set: Fast Cast+2%', (5, True)),
+                              ('Fast Cast+4% Unity Ranking: Fast Cast+1～3%', (4, True)),
+                              ('Fast Cast+5% Pet: Attack+10', (5, False))):
+            self.assertEqual(fastcast._bonus(raw, "head"), expected, raw)
+        it = ep.Item("feet", "", """{name="test",augments={'Pet: "Fast Cast"+9','"Fast Cast"+6'}}""")
+        self.assertEqual(fastcast.item_fast_cast(None, it), (6, False))
+        with tempfile.TemporaryDirectory() as tmp:
+            Path(tmp, "items.lua").write_text('[1] = {id=1,en="Hat",ja="帽子"}', encoding="utf-8")
+            Path(tmp, "item_descriptions.lua").write_text('[1] = {id=1,en="Fast Cast+9%",ja="ファストキャスト+3%"}', encoding="utf-8")
+            self.assertEqual(fastcast.item_fast_cast(tmp, ep.Item("head", "", '"Hat"')), (0, True))
+
+    def test_fc_150(self):
+        p = Project("PLD")
+        p.set_three_stage(True)
+        p.assign("sets.precast.FC", ep.parse_equipped_set('sets.exported={legs="ＰＩチュリダル+3"}'))
+        p.set_fast_cast(10, "auto")
+        data = json.loads(p.to_json())
+        del data["jobs"]["PLD"]["fc_calc"]
+        old = Project.from_json(json.dumps(data))
+        self.assertFalse(old.fc_confirmed)
+        with self.assertRaises(ValueError):
+            old.to_lua()
+        data["jobs"]["PLD"]["fc_state"] = "manual"
+        manual = Project.from_json(json.dumps(data))
+        self.assertEqual((manual.fast_cast, manual.fc_state), (10, "manual"))
+
     def test_cape(self):
         for name in ("フィフォレケープ+１", "フィフォレケープ ＋１", "Fi Follet Cape +1", "fi follet cape+1"):
             for aug, value in [("Rank:1", 1), ("Rank: 5", 5), ("Rank 6", 5), ("ランク１５", 10),

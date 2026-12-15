@@ -32,7 +32,7 @@ from project import Project, RECEIVED_KIND, atomic_write
 APP_NAME = "GearSwapKit"
 # Errors reported while generating Lua
 LUA_ERRORS = (ValueError, TypeError, KeyError, AttributeError, IndexError)
-VERSION = "1.5.0"
+VERSION = "1.5.1"
 BASE = os.path.dirname(os.path.abspath(sys.argv[0] if "__compiled__" in globals() else __file__))
 _APPDATA = os.environ.get("APPDATA") or os.path.expanduser("~")
 SETTINGS = os.path.join(_APPDATA, "GearSwapKit", "gearswapkit_settings.json")
@@ -1356,8 +1356,8 @@ class App:
         msg = L("装備から計算したFCは %d%% です (%s)。",
                 "Fast Cast from the set: %d%% (%s).") % (total, detail)
         if unknown:
-            msg = L("FCの確認分は%d%%です。未確定の装備（%s）は強化値を確認し、合計欄を手で補正してください。",
-                    "Confirmed Fast Cast: %d%%. Check the missing values for %s and edit the total by hand.") % (
+            msg = L("FCの確認分は%d%%です。未確定の装備（%s）は対象・条件・強化値を確認し、合計欄を手で補正してください。",
+                    "Confirmed Fast Cast: %d%%. Check the applicable conditions and values for %s and edit the total by hand.") % (
                         total, sep.join(self.item_name(u) for u in unknown))
         if not res_dir:
             msg = L("res が見つかりません。装備説明を参照できないため暫定値です。 ",
@@ -1395,7 +1395,7 @@ class App:
             return
         text = self.fc_var.get().strip()
         try:
-            if not text:
+            if text in ("", "-"):
                 self.project.set_fast_cast(0, "pending")
             else:
                 value = self.project.set_fast_cast(text)

@@ -74,7 +74,7 @@ Choosing weapons for the cycle, in the order you want them:
 
 [Loquacious Earring](https://wiki.ffo.jp/html/2367.html) counts as an estimated 2%. [Fi Follet Cape +1](https://wiki.ffo.jp/html/33912.html) contributes only its augment. An explicit Fast Cast value counts once. With only a rank, the supported values are 1% at rank 1, 5% at ranks 5 and 6, and 10% at rank 15.
 
-`//gs export` can omit Rare gear augments. Missing or conflicting cape values are flagged and excluded from the subtotal. Check the actual augment in game, enter the corrected **total** in **Fast Cast in this set (%)**, and save your work. For example, enter 52 if the subtotal is 42% and excludes your rank 15 cape. Enter a whole number from 0 to 100. Entering 52% saves 52. Recalculating the same gear or reopening your work preserves the manual total. To return to automatic calculation, clear the field and click **Calculate from gear**. Changing or removing gear resets the correction. Leave the gear's augment strings unchanged.
+`//gs export` can omit Rare gear augments. Missing or conflicting cape values are flagged and excluded from the subtotal. Check the actual augment in game, enter the corrected **total** in **Fast Cast in this set (%)**, and save your work. For example, enter 52 if the subtotal is 42% and excludes your rank 15 cape. Enter a whole number from -10 to 999. Entering 52% saves 52. Recalculating the same gear or reopening your work preserves the manual total. To return to automatic calculation, clear the field and click **Calculate from gear**. Changing or removing gear resets the correction. Leave the gear's augment strings unchanged.
 
 Only slots written to the normal precast set count toward the total. Weapons excluded from output or managed by weapon cycling are omitted. Paladin ammo still counts. To include Fast Cast from a weapon you keep equipped, check the actual gear and enter the total manually.
 
@@ -171,6 +171,14 @@ From then on, edit your sets in `<JOB>_gear.lua`. While that file exists, gear c
 GearSwap loads extra files after your job Lua and they can override it: `user-globals.lua`, `<Name>-globals.lua`, and `<JOB>_gear.lua` / `<Name>_<JOB>_gear.lua`. If any of those define `init_gear_sets`, the kit's sets won't be used. **Make Lua** warns you when it finds one. New GearSwap users usually don't have these.
 
 ## Changelog
+
+### 1.5.1
+
+- Gear totals over 100% are preserved when calculated, entered by hand, saved and reopened. Enter a whole number from -10 to 999. PLD's three-stage swap keeps the full total in Lua and caps Fast Cast at 80% only for timing.
+- PLD's three-stage swap now ignores pending commands from interrupted spells and from before `//gs reload`. Regenerate your PLD Lua file to apply the fix.
+- On each cast, PLD adds the current /RDM trait (0% below level 15, 10% at 15, 15% at 35 and 20% at 55). If the subjob ID, required /RDM level or cast time is unavailable, a chat message explains why the three-stage swap was skipped.
+- Fast Cast now excludes automaton and other non-wearer effects, checks ear placement and counts penalties. Conditional bonuses and ambiguous item versions are flagged. Only confirmed values count toward the subtotal.
+- Use **Calculate from gear** to refresh older automatic totals. Manual totals are preserved. These changes have not been tested in game.
 
 ### 1.5.0
 - Added ranged midcast sets for active Double Shot and Triple Shot.

@@ -128,7 +128,7 @@ i18n.set_lang("ja")
 p2 = Project.from_json(p1.to_json())
 p2.set_job("PLD")
 check(p2.three_stage and p2.fast_cast == 40, "3 段階とファストキャストを保存して読み直せる")
-for invalid in ("abc", 120, -1, "5.5", "52%%"):
+for invalid in ("abc", 1000, True, None, -11, "5.5", "52%%"):
     try:
         p2.set_fast_cast(invalid)
     except ValueError:
@@ -142,7 +142,17 @@ pw.assign("sets.precast.WS", H('sets.exported={ head="ＮＹヘルム+1" }'))
 check("interruption" not in pw.to_lua() and "Magical" not in pw.to_lua(), "ナイト以外には、ナイトの仕組みを出さない")
 
 if os.path.exists(LUAC):
-    for three, lua in ((False, lua0), (True, lua1)):
+    import json
+    for value in (80, 81, 100, 101, 107, 124, 999):
+        p2.set_fast_cast(str(value) + "%")
+        restored = Project.from_json(p2.to_json())
+        check(restored.fast_cast == value and "local fast_cast = %d " % value in restored.to_lua(), str(value))
+    data = json.loads(p2.to_json())
+    data["jobs"]["PLD"]["fast_cast"] = 1000
+    broken = Project.from_json(json.dumps(data))
+    check(broken.load_warnings and not broken.fc_confirmed, "破損したFCを拒否")
+    p2.set_fast_cast(107)
+    for three, lua in ((False, lua0), (True, lua1), (True, Project.from_json(p2.to_json()).to_lua())):
         d = tempfile.mkdtemp()
         path = os.path.join(d, "PLD.lua")
         with open(path, "w", encoding="utf-8", newline="\n") as fh:
@@ -150,7 +160,7 @@ if os.path.exists(LUAC):
         r = subprocess.run([LUAC, "-p", path], capture_output=True)
         check(r.returncode == 0, "luac を通る " + r.stderr.decode("utf-8", "replace"))
         if os.path.exists(LUA51):
-            r = subprocess.run([LUA51, os.path.join(HERE, "pld_lua_test.lua"), path, "1" if three else "0"], capture_output=True)
+            r = subprocess.run([LUA51, os.path.join(HERE, "pld_lua_test.lua"), path, "1" if three else "0", "107" if "local fast_cast = 107 " in lua else "40"], capture_output=True)
             sys.stdout.buffer.write(r.stdout + r.stderr)
             check(r.returncode == 0, "模擬 GearSwap で、ナイトの仕組みが正しい (3 段階 = %s)" % three)
 

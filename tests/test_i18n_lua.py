@@ -136,7 +136,8 @@ try:
     check("spell.skill == 'Elemental Magic'" in sch, "SCH: 精霊魔法は英語名で見る")
     check("['Kenkonken'] = true" in outs.get("PUP", ""), "PUP: 乾坤圏は英語名で見る")
     check("has_attachment('Strobe', 'Strobe II')" in outs.get("PUP", ""), "PUP: ストロボは英語名で見る")
-    check("player.sub_job == 'RDM')" in outs.get("PLD", ""), "PLD: サポ赤は RDM で見る")
+    check("player.sub_job_id, player.sub_job_level" in outs.get("PLD", "") and "job == 5" in outs["PLD"],
+          "PLD: サポ赤は言語に依存しないIDとレベルで判定")
 
     if LUAC and os.path.exists(LUAC):
         d = tempfile.mkdtemp()

@@ -596,11 +596,11 @@ class Project:
 
     def set_fast_cast(self, value, state="manual"):
         text = str(value).strip()
-        if not re.fullmatch(r"\d{1,3}\s*[%％]?", text) or state not in ("auto", "manual", "pending", "legacy"):
-            raise ValueError(L("FCは0〜100の整数で入力してください。", "Enter a whole Fast Cast value from 0 to 100."))
+        if not re.fullmatch(r"-?\d{1,3}\s*[%％]?", text) or state not in ("auto", "manual", "pending", "legacy"):
+            raise ValueError(L("FCは-10〜999の整数で入力してください。", "Enter a whole Fast Cast value from -10 to 999."))
         n = int(text.rstrip("%％"))
-        if n > 100:
-            raise ValueError(L("FCは100以下で入力してください。", "Fast Cast must be 100 or less."))
+        if not -10 <= n <= 999:
+            raise ValueError(L("FCは-10〜999の範囲で入力してください。", "Fast Cast must be between -10 and 999."))
         self._cur().fast_cast = n
         self._cur().fc_state = "pending" if state == "auto" and self.cure_fc_differs else state
         return n
@@ -683,8 +683,9 @@ class Project:
                     weapons={slot: [it.raw for it in lst] for slot, lst in d.weapons.items() if lst},
                     lockstyle=d.lockstyle, received_manual=sorted(d.received_manual),
                     ammo={r: it.raw for r, it in d.ammo.items()}, ws_ammo={w: it.raw for w, it in d.ws_ammo.items()},
-                    three_stage=d.three_stage, fast_cast=d.fast_cast, fc_state=d.fc_state, pup_auto=d.pup_auto,
-                    auto_waist=d.auto_waist,
+                    three_stage=d.three_stage, fast_cast=d.fast_cast, fc_state=d.fc_state,
+                    pup_auto=d.pup_auto, auto_waist=d.auto_waist,
+                    **({"fc_calc": 1} if d.fc_state == "auto" else {}),
                     **({"dummy_songs": d.dummy_songs} if d.dummy_songs is not None else {}))
 
     def to_json(self):
@@ -842,6 +843,8 @@ class Project:
             if state == "auto" and not self.fc_items():
                 self._warn(job, "sets.precast.FC", L("計算対象の装備がありません", "no gear for automatic calculation"))
                 fc_error = True
+            if state == "auto" and jd.get("fc_calc") != 1:
+                state = "legacy"
             try:
                 self.set_fast_cast(fc, state)
             except ValueError as ex:
