@@ -1,7 +1,11 @@
 # -*- coding: utf-8 -*-
 """Drives the GUI (tkinter) without showing it. Run (from GearSwapKit/): python -I tests/test_gui.py (with a Python that has tkinter)"""
 import os
+import json
 import sys
+import warnings
+from unittest.mock import patch
+from pathlib import Path
 import tkinter as tk
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -10,11 +14,13 @@ sys.path.insert(0, ROOT)
 sys.path.insert(0, HERE)
 import _env as ENV
 import app as A
+import generator as G
 import export_parser as EP
 import tempfile as _tf
 # Point settings at a temp folder during the test so the real settings file (gearswapkit_settings.json) isn't touched
 A.SETTINGS = os.path.join(_tf.mkdtemp(), "gearswapkit_settings.json")
 
+A.OLD_SETTINGS = A.SETTINGS + ".old"
 fails = []
 
 
@@ -24,11 +30,40 @@ def check(cond, msg):
         sys.stdout.buffer.write(("NG: %s\n" % msg).encode("utf-8"))
 
 
+with patch.object(A.messagebox, "showwarning") as warn:
+    check(A.load_settings() == {} and not warn.called, "初回起動では警告しない")
+    for data in ("{", "[]"):
+        Path(A.SETTINGS).write_text(data, encoding="utf-8")
+        warn.reset_mock()
+        check(A.load_settings() == {} and warn.called and A.SETTINGS in warn.call_args.args[1], "壊れた設定を通知")
+    Path(A.SETTINGS).unlink()
+    with patch.object(A, "atomic_write", side_effect=OSError("write failed")):
+        A.save_settings({})
+        check("write failed" in warn.call_args.args[1] and not Path(A.SETTINGS).exists(), "設定保存失敗を通知")
+    with patch.object(A.tk, "Tk") as window, patch.object(A, "App"), patch.object(A, "load_settings", return_value={"lang":"ja"}), patch.object(A.os.path, "exists", return_value=True):
+        window.return_value.iconbitmap.side_effect = tk.TclError("icon failed")
+        A.main()
+        check("icon failed" in warn.call_args.args[1], "アイコンの失敗を通知")
+with warnings.catch_warnings(record=True) as caught:
+    warnings.simplefilter("always")
+    check(G.valid_set_path("sets['broken]") is None and caught and "引用符" in str(caught[0].message), "不正なキーを拒否して通知")
+
 root = tk.Tk()
 root.withdraw()
 gui = A.App(root)
 root.update()
 
+bad_var = tk.StringVar()
+with patch.object(bad_var, "trace_remove", side_effect=tk.TclError("trace failed")), patch.object(A.messagebox, "showwarning") as warn:
+    gui._traces.append((bad_var, "tid"))
+    gui.rebuild()
+    check(warn.called and "trace failed" in warn.call_args.args[1], "監視解除失敗を通知")
+for bad in ('head="A".."B"', 'head={name="A"}.."B"', 'head=="A"', 'head="A'):
+    text = 'sets.exported={\n' + bad + ',\nbody="ok",body="other"}'
+    with patch.object(A.filedialog, "askopenfilename", return_value=A.SETTINGS), patch.object(EP, "read_file", return_value=text), patch.object(A.messagebox, "showwarning") as warn:
+        inv = gui.ask_inventory()
+        check("head" not in inv and len(inv["body"]) == 2 and warn.called and bad in warn.call_args.args[1], "不正な所持品を除き通知 " + bad)
+    check("head" not in EP.parse_equipped_set(text), "装備の式を途中まで採用しない")
 rows = gui.tree.get_children()
 check(len(rows) >= 10, "SMN のセットが一覧に出る (実際 %d)" % len(rows))
 first = gui.current()
@@ -85,6 +120,7 @@ ws_vals = gui.name_cb.cget("values")
 check(any("Retribution" in v for v in ws_vals) and not any("Jishnu" in v for v in ws_vals), "SMN の WS に両手棍は出て、弓術は出ない")
 gui.job_var.set("RNG")
 gui.on_job()
+check(any("ダブルショット効果中" in r["title"] for r in gui._rows.values()), "日本語版の狩人専用着弾欄")
 check(any("Jishnu" in v for v in gui.name_cb.cget("values")), "RNG に変えると、弓術の WS が出る")
 gui.kind_var.set("被強化の装備")
 check(len(gui.name_cb.cget("values")) == 4 and any("被ファランクス" in v for v in gui.name_cb.cget("values")),
@@ -320,7 +356,126 @@ gui.show_detail()
 check(not gui.fc_box.winfo_manager() and bool(gui.stage_box.winfo_manager())
       and ("%d%%" % gui.project.fast_cast) in gui.stage_fc_lbl.cget("text"),
       "詠唱中断では、欄は出ず、3 段階の着替えに計算した値が出る")
-gui.project.assignments.pop("sets.precast.FC", None)
+# Correct the total without inventing missing Rare augments.
+gui.tree.selection_set(rows_fc["sets.precast.FC"])
+gui.show_detail()
+gui.project.assign("sets.precast.FC", EP.parse_equipped_set(
+    'sets.exported={left_ear="ロケイシャスピアス",back="フィフォレケープ+１"}'))
+gui.calc_fast_cast()
+check(gui.fc_var.get() == "2" and "未確定" in gui.status.cget("text"), "強化値不明の背を区別する")
+gui.fc_var.set("12")
+restored = type(gui.project).from_json(gui.project.to_json())
+check(restored.fast_cast == 12 and restored.assignments["sets.precast.FC"]["back"].raw == '"フィフォレケープ+１"',
+      "補正した合計だけを保存し、装備照合用の強化値を追加しない")
+with patch.object(A.FCALC, "set_fast_cast", side_effect=OSError("item_descriptions.lua")):
+    gui.calc_fast_cast()
+check(gui.fc_var.get() == "12" and "失敗" in gui.status.cget("text") and "item_descriptions.lua" in gui.status.cget("text"),
+      "装備データの読み取り失敗で手入力の値を壊さない")
+gui.project = restored
+restored.assign("sets.precast.FC", EP.parse_equipped_set('sets.exported={back="フィフォレケープ+１",left_ear="ロケイシャスピアス"}'))
+gui.calc_fast_cast()
+check(gui.fc_var.get() == "12" and "手入力" in gui.fc_advice.cget("text"), "同じ装備の再計算で手入力を保持")
+gui.fc_var.set("52%")
+check(gui.fc_var.get() == "52" and type(restored).from_json(restored.to_json()).fast_cast == 52, "表示と保存が一致")
+gui.fc_var.set("abc")
+check(gui.fc_var.get() == "52" and restored.fast_cast == 52 and "整数" in gui.status.cget("text"), "不正な入力は通知して戻す")
+gui.fc_var.set("40")
+restored.set_three_stage(True)
+restored.assign("sets.midcast.interruption", EP.parse_equipped_set('sets.exported={head="test"}'))
+restored.assign("sets.precast.FC", EP.parse_equipped_set('sets.exported={back="フィフォレケープ+１"}'))
+with patch.object(A.FCALC, "set_fast_cast", side_effect=OSError("item_descriptions.lua")):
+    gui.calc_fast_cast()
+check(restored.fc_state == "pending" and gui.fc_var.get() != "40" and "失敗" in gui.status.cget("text"), "別装備の計算失敗")
+gui.calc_fast_cast()
+pending = type(restored).from_json(restored.to_json())
+check(pending.fc_state == "pending" and "未確定" in gui.fc_advice.cget("text"), "未確定のまま保存・読込")
+with patch.object(A.messagebox, "showwarning") as warning, patch.object(restored, "write_lua") as write:
+    gui.make_lua()
+    check(warning.called and "未確定" in warning.call_args.args[1] and not write.called, "未確定なら書き出さない")
+gui.fc_var.set("10")
+check("local fast_cast = 10" in restored.to_lua(), "新たな手入力で出力可能")
+restored.clear("sets.precast.FC")
+check(restored.fc_state == "pending" and not restored.fast_cast, "解除でも手入力を持ち越さない")
+restored.set_three_stage(False)
+
+# Exercise initial and calculated zero, old files and character-by-character editing.
+pr = gui.project = type(restored)("PLD")
+pr.set_three_stage(True)
+pr.assign("sets.midcast.interruption", EP.parse_equipped_set('sets.exported={head="test"}'))
+gui.refresh(select="sets.precast.FC")
+root.update()
+with patch.object(A.messagebox, "showerror") as err, patch.object(A.messagebox, "showwarning") as warn, patch.object(pr, "write_lua") as write:
+    gui.preview()
+    gui.make_lua()
+    check(err.called and "未確定" in err.call_args.args[1] and warn.called and not write.called, "初期0ではプレビュー・書出しを拒否")
+entry = gui.fc_entry
+for text in ("52%", "40", "0"):
+    entry.delete(0, "end")
+    for char in text:
+        entry.insert("insert", char)
+        root.update()
+    check(entry.get() == text.rstrip("%") and pr.fast_cast == int(text.rstrip("%")) and pr.fc_state == "manual",
+          "FCの1文字入力と置換 " + text)
+check("local fast_cast = 0 " in pr.to_lua(), "手入力0は出力可能")
+pr.assign("sets.precast.FC", EP.parse_equipped_set('sets.exported={ammo="石つぶて"}'))
+gui.calc_fast_cast()
+check(pr.fc_state == "auto" and "local fast_cast = 0 " in pr.to_lua(), "装備から確認した0は出力可能")
+pr.assign("sets.precast.FC", EP.parse_equipped_set('sets.exported={ammo="サピエンスオーブ",left_ear="ロケイシャスピアス"}'))
+pr.set_fast_cast(2)
+data = json.loads(pr.to_json())
+del data["jobs"]["PLD"]["fc_state"]
+old = json.dumps(data)
+gui.project = type(pr).from_json(old)
+gui.show_detail()
+check(entry.get() == "2" and "旧版" in gui.fc_advice.cget("text") and not gui.project.fc_confirmed, "旧版の値を未確定で表示")
+with patch.object(A.FCALC, "set_fast_cast", side_effect=OSError("read failed")):
+    gui.calc_fast_cast()
+check(entry.get() == "2" and not gui.project.fc_confirmed and "read failed" in gui.status.cget("text"), "再計算失敗で旧値を保護")
+gui.calc_fast_cast()
+check(entry.get() == "4" and gui.project.fc_state == "auto" and "local fast_cast = 4 " in gui.project.to_lua(), "旧版2を再計算して4に更新")
+gui.project = type(pr).from_json(old)
+gui.show_detail()
+entry.delete(0, "end")
+entry.insert(0, "2")
+gui.calc_fast_cast()
+check(entry.get() == "2" and gui.project.fc_state == "manual", "旧版の補正を再入力で維持")
+# Check the exported precast slots against the shared 3-stage total.
+gui.project = pr
+gui.refresh(select="sets.precast.FC")
+with patch.object(gui, "ask_equipped_set", return_value=EP.parse_equipped_set(
+        'sets.exported={main="サクパタソード",ammo="サピエンスオーブ"}')):
+    gui.assign_export()
+check(pr.fast_cast == 2 and "サクパタソード" not in pr.to_lua() and "local fast_cast = 2 " in pr.to_lua(),
+      "武器OFFのFCは矢弾だけ")
+gui.weapons_var.set(True)
+gui.on_weapons()
+check(not pr.fc_confirmed, "武器を出力するようになったら再確認")
+gui.calc_fast_cast()
+check(pr.fast_cast == 12 and "サクパタソード" in pr.to_lua(), "武器ONでは剣も加算")
+broken = json.loads(pr.to_json())
+broken["include_weapons"] = "true"
+gui.project = type(pr).from_json(json.dumps(broken))
+gui.refresh(select="sets.precast.FC")
+check(not gui.project.fc_confirmed and "未確定" in gui.fc_advice.cget("text"), "復元失敗後は未確定")
+gui.calc_fast_cast()
+check(gui.project.fc_confirmed and "local fast_cast = 2 " in gui.project.to_lua(), "復元後の武器OFF設定に合わせて再計算")
+gui.project = pr
+gui.refresh(select="sets.precast.FC.Cure")
+with patch.object(gui, "ask_equipped_set", return_value=EP.parse_equipped_set('sets.exported={main="タンモガイ"}')):
+    gui.assign_export()
+check(not pr.fc_confirmed and "ケアル" in gui.status.cget("text"), "ケアルの詠唱開始変更を通知")
+gui.refresh(select="sets.precast.FC")
+gui.calc_fast_cast()
+check(not pr.fc_confirmed and "全魔法共通" in gui.fc_advice.cget("text"), "通常の再計算だけでは確定しない")
+with patch.object(A.messagebox, "showwarning") as warn, patch.object(pr, "write_lua") as write:
+    gui.make_lua()
+    check(warn.called and "ケアル" in warn.call_args.args[1] and not write.called, "異なるケアル開始装備を未確認で出力しない")
+gui.fc_var.set("7")
+check("local fast_cast = 7 " in pr.to_lua() and "タンモガイ" in pr.to_lua(), "確認した共通値を出力")
+gui.weapons_var.set(False)
+gui.on_weapons()
+gui.project = restored
+gui.refresh(select="sets.precast.FC")
 
 # Language switch: after switching to English and rebuilding the UI it still works, the main buttons are in English, and the project is kept. Switch back to Japanese at the end
 import i18n as I18N
@@ -340,6 +495,7 @@ check(gui.make_btn.cget("text") == "Make Lua" and gui.preview_btn.cget("text") =
 check(gui.pick_btn.cget("text") == "Pick from inventory…", "所持品のボタンが英語になる")
 check(gui.tree.heading("#0")["text"] == "Set", "一覧の見出しが英語になる")
 check(len(gui.tree.get_children()) >= 10, "英語でも一覧が出る")
+check(any("Triple Shot active" in r["title"] for r in gui._rows.values()), "英語版のコルセア専用着弾欄")
 check(A.slot_name("head") == "Head", "部位名が英語になる")
 gui.lockstyle_var.set("78")
 check(gui.project.lockstyle == 78, "作り直したあとも、欄の変更が作業内容に入る")
@@ -362,6 +518,15 @@ gui.root = type("R", (), {"destroy": lambda self: closed.append(1)})()
 asked = []
 A.messagebox.askyesno = lambda *a, **k: asked.append(a) or answer[0]
 answer = [False]
+bad_file = Path(gui.autosave_path())
+bad_file.write_bytes(b"\xff")
+for gui.project_path in (str(bad_file), None):
+    with patch.object(A.messagebox, "showwarning") as warn:
+        gui.on_close()
+        check(warn.call_count == 1 and "utf-8" in warn.call_args.args[1] and asked and not closed
+              and bad_file.read_bytes() == b"\xff", "比較に失敗したら理由を示し、拒否した場合は上書きも終了もしない")
+    asked.clear()
+bad_file.unlink()
 gui.on_close()
 saved = os.path.join(tmpd, "WAR_kit.json")
 check(os.path.exists(saved) and closed and not asked, "保存先が無ければ、聞かずに保存して閉じる")
@@ -382,7 +547,15 @@ check(A.load_settings().get("last_project") == saved, "閉じるときに保存�
 root2 = tk.Toplevel(root)
 gui2 = A.App(root2)
 check(gui2.project_path == saved and gui2.project.has_work("WAR"), "起動したとき、前回の作業を自動で開く")
-root2.destroy()
+gui2.project.assign("sets.idle", EP.parse_equipped_set('sets.exported={head="saved change"}'))
+with patch.object(A.filedialog, "askopenfilename", return_value=saved), patch.object(A.messagebox, "askyesnocancel", return_value=True):
+    gui2.open_project()
+check(gui2.project.assignments["sets.idle"]["head"].name == "saved change", "同じ作業を開いて保存した内容が画面に残る")
+with patch.object(A.messagebox, "askyesno", return_value=True):
+    gui2.on_close()
+reopened = A.Project.from_json(Path(saved).read_text(encoding="utf-8"))
+check(reopened.assignments["sets.idle"]["head"].name == "saved change", "終了後も変更が残る")
+
 
 root.destroy()
 sys.stdout.buffer.write((("OK GearSwapKit 画面: 失敗 0 件" if not fails else "FAILED %d" % len(fails)) + "\n").encode("utf-8"))

@@ -242,6 +242,16 @@ RANGED_ENTRIES = [
          help="飛命を重視するときの遠隔攻撃の装備 (//gs c cycle RangedMode で Acc にしたとき。sets.midcast.RA.Acc)。"),
 ]
 
+# Keep ability activation separate from ranged midcast gear.
+SHOT_ENTRIES = {
+    "RNG": dict(path="sets.RA_DoubleShot", buff_id=433, verified=False,
+                title="遠隔の着弾 (ダブルショット効果中)",
+                help="通常の遠隔攻撃で、スナップショット装備の後に毎射、通常の着弾装備に重ねます。ダブルショットを使う瞬間の装備は「技ごとの追加」で設定します。"),
+    "COR": dict(path="sets.RA_TripleShot", buff_id=467, verified=False,
+                title="遠隔の着弾 (トリプルショット効果中)",
+                help="通常の遠隔攻撃で、スナップショット装備の後に毎射、通常の着弾装備に重ねます。トリプルショットを使う瞬間の装備は「技ごとの追加」で設定します。"),
+}
+
 # COR rolls and Quick Draw. Names match the author's COR_gear.lua
 COR_QD_MODES = [("sets.RA_QDSTP", "ソーティ", "StoreTP"), ("sets.RA_QDDPS", "通常", "Damage")]
 COR_ENTRIES = [
@@ -492,6 +502,8 @@ def sets_for_job(job):
     out += WEAPON_ENTRIES
     if job in WS.RANGED_SET_JOBS:
         out += RANGED_ENTRIES
+    if job in SHOT_ENTRIES:
+        out.append(SHOT_ENTRIES[job])
     if job in WS.RANGED_JOBS:
         out += [e for e in AMMO_ENTRIES if job in e.get("jobs", (job,))]
     out += JOB.get(job, [])
@@ -603,6 +615,8 @@ _EN = {
     "sets.precast.WS.RangeMagic": ("Weapon skill (ranged magical)", "Gear worn for magical ranged weapon skills (Leaden Salute, Wildfire, Trueflight, etc.): Magic Attack, Magic Damage, Ranged Accuracy. If left empty, \"Weapon skill (magical / hybrid)\" is used. Ranged magical weapon skills you add per skill are built on top of this set."),
     "sets.precast.WS.Range": ("Weapon skill (ranged physical)", "Gear worn for physical Archery and Marksmanship weapon skills (Jishnu's Radiance, Last Stand, etc.): Ranged Attack, Ranged Accuracy, weapon skill damage. Magical ranged weapon skills such as Leaden Salute use \"Weapon skill (magical / hybrid)\"."),
     # ranged (RNG / COR)
+    "sets.RA_DoubleShot": ("Ranged midcast (Double Shot active)", "After Snapshot, override the selected slots of your normal ranged gear on every shot while Double Shot is active. Set activation gear separately under Job ability."),
+    "sets.RA_TripleShot": ("Ranged midcast (Triple Shot active)", "After Snapshot, override the selected slots of your normal ranged gear on every shot while Triple Shot is active. Set activation gear separately under Job ability."),
     "sets.precast.RA": ("Ranged precast (Snapshot)", "Gear worn the moment you start a ranged attack: Snapshot, Rapid Shot and anything else that speeds up the draw."),
     "sets.RA_STP": ("Ranged attack (Store TP)", "Your base gear while a ranged attack is going off (sets.midcast.RA): Store TP, Ranged Attack, Ranged Accuracy."),
     "sets.RA_ACC": ("Ranged attack (accuracy)", "Ranged attack gear for when you need more Ranged Accuracy (//gs c cycle RangedMode to Acc; sets.midcast.RA.Acc)."),
@@ -681,7 +695,7 @@ _EN = {
 
 def _attach_en():
     groups = [(None, COMMON), (None, WEAPON_ENTRIES), (None, AMMO_ENTRIES), (None, RANGED_ENTRIES),
-              (None, list(SPELL_FAMILY_ENTRIES.values())),
+              (None, list(SHOT_ENTRIES.values())), (None, list(SPELL_FAMILY_ENTRIES.values())),
               (None, [e for _j, e in EXTRA_ENTRIES]),
               (None, [WS_MAGIC_ENTRY, WS_CRIT_ENTRY, WS_RANGE_MAGIC_ENTRY, WS_RANGE_ENTRY, BAR_ELEMENT_ENTRY])]
     groups += list(JOB.items())

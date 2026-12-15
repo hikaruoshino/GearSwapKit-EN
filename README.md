@@ -70,6 +70,22 @@ Choosing weapons for the cycle, in the order you want them:
 
 ![Weapon cycle picker (Summoner)](images/weapon_cycle.jpg)
 
+### Checking Fast Cast
+
+[Loquacious Earring](https://wiki.ffo.jp/html/2367.html) counts as an estimated 2%. [Fi Follet Cape +1](https://wiki.ffo.jp/html/33912.html) contributes only its augment. An explicit Fast Cast value counts once. With only a rank, the supported values are 1% at rank 1, 5% at ranks 5 and 6, and 10% at rank 15.
+
+`//gs export` can omit Rare gear augments. Missing or conflicting cape values are flagged and excluded from the subtotal. Check the actual augment in game, enter the corrected **total** in **Fast Cast in this set (%)**, and save your work. For example, enter 52 if the subtotal is 42% and excludes your rank 15 cape. Enter a whole number from 0 to 100. Entering 52% saves 52. Recalculating the same gear or reopening your work preserves the manual total. To return to automatic calculation, clear the field and click **Calculate from gear**. Changing or removing gear resets the correction. Leave the gear's augment strings unchanged.
+
+Only slots written to the normal precast set count toward the total. Weapons excluded from output or managed by weapon cycling are omitted. Paladin ammo still counts. To include Fast Cast from a weapon you keep equipped, check the actual gear and enter the total manually.
+
+Paladin’s 3-stage swap uses one Fast Cast total for all spells. If **Precast (Cure)** changes the gear worn at the start of casting, the normal calculation alone cannot confirm that total. Enter a verified common total or match the precast gear and recalculate. Changing only landing gear preserves your correction.
+
+Older work files do not distinguish manual corrections from calculated values. The saved total stays visible but unconfirmed. Click **Calculate from gear** to update it, or verify and re-enter the previous total to keep your correction.
+
+The initial 0 is unconfirmed. A zero you enter or calculate from gear is valid. For variable bonuses such as Tanmogayi’s, check the current bonus and enter the total.
+
+Missing item descriptions or a failed calculation can leave the total unconfirmed, even after saving and reopening. For Paladin's 3-stage swaps, recalculate successfully or enter the verified total before generating Lua.
+
 ## Job-specific features
 
 All of these are opt-in (a checkbox or a mode), so they stay out of your way if you don't want them.
@@ -97,6 +113,14 @@ All of these are opt-in (a checkbox or a mode), so they stay out of your way if 
 **Corsair**
 - Phantom Roll (`sets.CorsairRoll`); per-roll gear is built on top of it.
 - Quick Draw in three flavors: Store TP (`sets.RA_QDSTP`), damage (`sets.RA_QDDPS`), and magic accuracy (`sets.RA_QDACC`). Make the first two and `//gs c cycle QuickDrawMode` switches between them. Light Shot and Dark Shot always use the accuracy set.
+
+**Ranger and Corsair ranged midcast**
+
+1. Assign Snapshot, normal ranged gear, idle and engaged gear. Include every slot you want restored after a shot or interruption.
+2. On RNG, assign **Ranged midcast (Double Shot active)** (`sets.RA_DoubleShot`). On COR, use **Ranged midcast (Triple Shot active)** (`sets.RA_TripleShot`). Assign only the slots you want to change.
+3. Generate and reload the Lua. Each normal shot starts in Snapshot gear. At midcast, the kit checks the current buff and layers the special slots over your selected ranged set. This works even if the buff was active at reload. Mote-Include restores idle or engaged gear after the action.
+
+The new slots take precedence over existing Double Shot enhancement gear. Leave the new set empty to keep your current behavior. Use **Add per skill** → **Job ability** for activation gear. The new set does not apply to weapon skills or Quick Draw.
 
 **Corsair / Ranger ammo**
 - **Ammo by role**: physical bullets for shooting and physical WS, magic bullets for Leaden Salute and friends, a Quick Draw bullet, and special bullets for chosen WS. Special and Quick Draw bullets are swapped back out afterward so you never shoot them by accident.
@@ -145,6 +169,12 @@ From then on, edit your sets in `<JOB>_gear.lua`. While that file exists, gear c
 ## If GearSwap ignores your sets
 
 GearSwap loads extra files after your job Lua and they can override it: `user-globals.lua`, `<Name>-globals.lua`, and `<JOB>_gear.lua` / `<Name>_<JOB>_gear.lua`. If any of those define `init_gear_sets`, the kit's sets won't be used. **Make Lua** warns you when it finds one. New GearSwap users usually don't have these.
+
+## Changelog
+
+### 1.5.0
+- Added ranged midcast sets for active Double Shot and Triple Shot.
+- Updated Fast Cast calculations for Loquacious Earring and Fi Follet Cape +1. These changes have passed simulated tests. In-game verification is pending.
 
 ## Status
 

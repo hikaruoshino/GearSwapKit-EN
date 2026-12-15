@@ -7,6 +7,8 @@ No code from other authors is used. Gear contents (names, augments) are taken ve
 import datetime
 import json
 import os
+import re
+import warnings
 
 import export_parser as EP
 import ws_types as WS
@@ -71,8 +73,41 @@ def _en_skill_keys(text):
 
 def make_key(base, name):
     """sets.precast.WS + Leaden Salute -> sets.precast.WS['Leaden Salute']"""
-    safe = name.replace('\\', '\\\\').replace("'", "\\'")
-    return "%s['%s']" % (base, safe)
+    return "%s[%s]" % (base, EP.lua_quote(name, "'"))
+
+
+LUA_KEYWORDS = {"and", "break", "do", "else", "elseif", "end", "false", "for", "function", "if", "in", "local", "nil",
+                "not", "or", "repeat", "return", "then", "true", "until", "while"}
+_LUA_IDENT = re.compile(r'[A-Za-z_][A-Za-z_0-9]*')
+
+
+def valid_set_path(path):
+    """Return a canonical set path or None. Accept only identifiers and quoted string keys."""
+    if not isinstance(path, str) or not path.startswith("sets"):
+        return None
+    out = ["sets"]
+    i, n = 4, len(path)
+    while i < n:
+        c = path[i]
+        if c == ".":
+            m = _LUA_IDENT.match(path, i + 1)
+            if not m or m.group() in LUA_KEYWORDS:
+                return None
+            out.append("." + m.group())
+            i = m.end()
+        elif c == "[" and path[i + 1:i + 2] in ("'", '"'):
+            try:
+                s, j = EP.decode_string(path, i + 1)
+            except ValueError as ex:
+                warnings.warn(L("セット名の引用符内を読めません: ", "Invalid quoted set key: ") + str(ex), stacklevel=2)
+                return None
+            if j >= n or path[j] != "]" or not s or any(ord(ch) < 32 or ord(ch) == 127 for ch in s):
+                return None
+            out.append("[%s]" % EP.lua_quote(s, "'"))
+            i = j + 1
+        else:
+            return None
+    return "".join(out) if len(out) > 1 else None
 
 
 # Containers Mote-Include creates in init (Mote-Include.lua lines 112-124; no need to create them yourself). The kit creates sets.merit
@@ -100,6 +135,20 @@ def ammo_as_gear(job):
     return job not in WS.RANGED_JOBS
 
 
+def weapon_slots(job, weapons, separate_ammo):
+    """Return slots managed by cycling and ammo retained with weapon output off."""
+    cycle = {slot for slot, items in (weapons or {}).items() if items}
+    if separate_ammo:
+        cycle.add("ammo")
+    keep = ("ammo",) if ammo_as_gear(job) and "ammo" not in cycle else ()
+    return cycle, keep
+
+
+def output_slot(slot, include_weapons, cycle_slots, keep_slots):
+    """Apply the same slot rules to generated Lua and Fast Cast totals."""
+    return slot not in WEAPON_SLOTS or slot in keep_slots or (include_weapons and slot not in cycle_slots)
+
+
 def set_lines(path, items, include_weapons, base=None, cycle_slots=(), keep_slots=()):
     """Turn one set into Lua lines. items is {slot: Item}.
     If base is given, layer on that set (set_combine). When Mote-Include finds an individual move's set (sets.precast.CorsairRoll['...'] etc.),
@@ -109,9 +158,9 @@ def set_lines(path, items, include_weapons, base=None, cycle_slots=(), keep_slot
         it = items.get(slot)
         if it is None:
             continue
-        if slot in WEAPON_SLOTS and slot not in keep_slots and (not include_weapons or slot in cycle_slots):
+        if not output_slot(slot, include_weapons, cycle_slots, keep_slots):
             continue
-        lines.append("        %s=%s," % (slot, it.raw))
+        lines.append("        %s=%s," % (slot, EP.item_lua(it)))
     if not lines:
         return []
     if base:
@@ -124,8 +173,8 @@ WEAPON_LABEL_EN = {"main": "Main", "sub": "Sub", "range": "Ranged"}
 
 
 def _lua_str(text):
-    """Make a Lua string literal ("...")."""
-    return '"' + text.replace("\\", "\\\\").replace('"', '\\"') + '"'
+    """Quote a string for Lua 5.1."""
+    return EP.lua_quote(text)
 
 
 def weapon_names(items):
@@ -154,7 +203,7 @@ def weapon_blocks(weapons):
         names = weapon_names(items)
         top.append("    %s = {" % slot)
         for n, it in zip(names, items):
-            top.append("        [%s] = %s," % (_lua_str(n), it.raw))
+            top.append("        [%s] = %s," % (_lua_str(n), EP.item_lua(it)))
         top.append("    },")
         setup.append(L("    -- %s の武器の選択肢 (//gs c cycle %s)" % (label, field),
                        "    -- %s weapon choices (//gs c cycle %s)" % (WEAPON_LABEL_EN[slot], field)))
@@ -223,7 +272,11 @@ def overlay_blocks(buffs, emitted, job=None, toggles=(), dual=(), status=(), low
             rows.append(b[:4] + ((b[4] if len(b) > 4 else "idle"), (b[5] if len(b) > 5 else "Magic")))
     active = [b[:4] for b in rows if b[4] == "idle"]
     # "both" means both at the start of the action and during it (for effects on both cast time and recast, e.g. Scholar's Celerity)
-    casts = {ph: [b[:4] + (b[5],) for b in rows if b[4] in (ph, "both")] for ph in ("precast", "midcast")}
+    casts = {ph: [(b[0], b[1], b[5]) for b in rows if b[4] in (ph, "both")] for ph in ("precast", "midcast")}
+    # Apply special shot slots after existing ability enhancements.
+    shot = _SC.SHOT_ENTRIES.get(job)
+    if shot and shot["path"] in emitted:
+        casts["midcast"].append((shot["path"], shot["buff_id"], "Ranged Attack"))
     merits = [p for p in sorted(emitted) if p.startswith(MERIT_BASE + ".")]
     toggles = list(toggles or [])
     # One toggles entry: (state name, description, set path[, "melee" = layer only while engaged])
@@ -246,7 +299,9 @@ def overlay_blocks(buffs, emitted, job=None, toggles=(), dual=(), status=(), low
                   "local cast_gear = {precast = {}, midcast = {}}   -- {buff id, set, action type}"),
                 "local function cast_matches(kind, spell)",
                 "    if kind == 'WeaponSkill' then return spell.type == 'WeaponSkill' end",
-                "    if kind == 'Ranged Attack' then return spell.action_type == 'Ranged Attack' end",
+                "    if kind == 'Ranged Attack' then",
+                "        return spell.action_type == 'Ranged Attack' and spell.type ~= 'WeaponSkill' and spell.type ~= 'CorsairShot'",
+                "    end",
                 "    return spell.action_type == 'Magic' and spell.english ~= 'Impact'",
                 "end",
                 "local function equip_cast_gear(phase, spell)",
@@ -381,7 +436,7 @@ def _cast_reg(casts):
     for ph in ("precast", "midcast"):
         if casts.get(ph):
             reg.append(L("    -- 効果中に行動するときの装備の登録 (%s)" % ph, "    -- Register buff action gear (%s)" % ph))
-            for path, bid, en, ja, kind in casts[ph]:
+            for path, bid, kind in casts[ph]:
                 reg.append("    cast_gear.%s[#cast_gear.%s + 1] = {%d, %s, %s}" % (ph, ph, bid, path, _lua_str(kind)))
     return reg
 
@@ -566,10 +621,10 @@ def ammo_blocks(ammo, ws_ammo):
             "-- so you never fire it with a normal ranged attack. //gs c ammo equips the physical ammo."]) + ["local ammo = {"]
     for role, _label in AMMO_ROLES:
         if role in ammo:
-            top.append("    %s = %s," % (role, ammo[role].raw))
+            top.append("    %s = %s," % (role, EP.item_lua(ammo[role])))
     top += ["}", "local ws_ammo = {"]
     for en in sorted(ws_ammo):
-        top.append("    [%s] = %s," % (_lua_str(en), ws_ammo[en].raw))
+        top.append("    [%s] = %s," % (_lua_str(en), EP.item_lua(ws_ammo[en])))
     top += ["}", "local special_ammo = {"]
     for n in special:
         top.append("    [%s] = true," % _lua_str(n))
@@ -630,30 +685,62 @@ PET_TYPES = {"SMN": ("BloodPactRage", "BloodPactWard"), "BST": ("Monster",)}
 
 
 # Names of the data JSON files that couldn't be read. The window checks this after making the Lua and warns,
-# so set mappings never vanish silently
 MISSING_DATA = set()
 _DATA_CACHE = {}
+# Record malformed entries separately from unreadable data files.
+_DATA_ERRORS = {}
+DATA_ERRORS = _DATA_ERRORS
 
 
-def _load_data(name, key=None):
-    """Read a JSON file next to the kit, once. If it can't be read, record its name in MISSING_DATA and return {}."""
+def _valid_pet_moves(data):
+    """Validate job lists in pet_moves.json."""
+    out, errs = {}, []
+    for job, rows in data.items():
+        if job.startswith("_"):
+            continue                  # Metadata such as _source
+        if not isinstance(rows, list):
+            errs.append("%s: not a list" % job)
+            continue
+        good = [r for r in rows if isinstance(r, dict) and isinstance(r.get("en"), str) and isinstance(r.get("kind"), str)]
+        if len(good) != len(rows):
+            errs.append("%s: %d bad row(s)" % (job, len(rows) - len(good)))
+        out[job] = good
+    return out, errs
+
+
+def _valid_str_map(data):
+    """Validate spell categories in blu_spells.json."""
+    out = {k: v for k, v in data.items() if isinstance(k, str) and isinstance(v, str)}
+    return out, (["%d bad row(s)" % (len(data) - len(out))] if len(out) != len(data) else [])
+
+
+def _load_data(name, key=None, validate=None):
+    """Read a bundled JSON file once and report missing or malformed data."""
     if name not in _DATA_CACHE:
         path = os.path.join(os.path.dirname(os.path.abspath(__file__)), name)
         try:
             with open(path, encoding="utf-8") as f:
                 data = json.load(f)
             data = data[key] if key else data
-            _DATA_CACHE[name] = data if isinstance(data, dict) else None   # the wrong shape counts as unreadable too
+            if not isinstance(data, dict):
+                data = None               # the wrong shape counts as unreadable too
+            elif validate:
+                data, errs = validate(data)
+                if errs:
+                    _DATA_ERRORS[name] = errs
+            _DATA_CACHE[name] = data
         except (OSError, ValueError, KeyError, TypeError):
             _DATA_CACHE[name] = None
     if _DATA_CACHE[name] is None:
         MISSING_DATA.add(name)
         return {}
+    if _DATA_ERRORS.get(name):
+        MISSING_DATA.add(name)
     return _DATA_CACHE[name]
 
 
 def _pet_moves():
-    return _load_data("pet_moves.json")
+    return _load_data("pet_moves.json", validate=_valid_pet_moves)
 
 
 def pet_map_rows(job, emitted):
@@ -682,7 +769,7 @@ def blu_map_rows(job, emitted):
     have = {c for c in BLU_SETS if "sets.midcast.%s" % c in emitted}
     if not have and "sets.midcast.BlueMagicAcc" not in emitted:
         return {}
-    data = _load_data("blu_spells.json", "spells")
+    data = _load_data("blu_spells.json", "spells", validate=_valid_str_map)
     if "sets.midcast.BlueMagicAcc" in emitted:
         have.add("BlueMagicAcc")
         data = dict(data, **{n: "BlueMagicAcc" for n in BLU_ACC_SPELLS})
@@ -1444,7 +1531,8 @@ def build_lua(job, assignments, include_weapons=False, title=None, aliases=None,
     (stock Mote-Include looks up move names in English, while builds modified for Japanese names look them up in Japanese; this makes both work).
     weapons: {main/sub/range: [Item, ...]}. If present, adds weapon cycling via //gs c cycle MainWeapons etc.
     buffs: [(sets.buff set path, buff ID, English name, Japanese name)]. If present, adds logic that layers gear worn for a buff's whole duration."""
-    used = {p: s for p, s in assignments.items() if s}
+    # Only validated paths may appear as Lua expressions.
+    used = {p: s for p, s in assignments.items() if s and valid_set_path(p) == p}
     # Bar-spells layer on Enhancing Magic gear, so write them after it
     order = sorted(used, key=lambda p: (_depth(p) + (1 if p == "sets.midcast.BarElement" else 0), p.endswith("]"),
                                         list(assignments).index(p)))
@@ -1470,10 +1558,7 @@ def build_lua(job, assignments, include_weapons=False, title=None, aliases=None,
     ammo_top, ammo_pre, ammo_after, ammo_setup, ammo_cmds = ammo_blocks(ammo, ws_ammo)
     out.extend(ammo_top)       # before job_self_command (it uses the local ammo)
     # Slots covered by weapon cycling are left out of sets (Mote rebuilds gear after a cycle, so the set's weapon would overwrite the choice)
-    cycle_slots = {slot for slot, items in (weapons or {}).items() if items}
-    if ammo_top:
-        cycle_slots.add("ammo")     # ammo is swapped by the ammo-selection logic, so keep it out of sets
-    keep_slots = ("ammo",) if ammo_as_gear(job) and "ammo" not in cycle_slots else ()
+    cycle_slots, keep_slots = weapon_slots(job, weapons, ammo_top)
     def keep_for(path):
         if job == "BRD" and path in BRD_SONG_SETS:
             return keep_slots + ("range",)
@@ -1682,7 +1767,8 @@ def build_lua(job, assignments, include_weapons=False, title=None, aliases=None,
                 emitted.add(target)
         out.extend(lines)
     # Output for the English client doesn't include Japanese-name aliases
-    alias_lines = [] if is_en() else ["    %s = %s" % (a, target) for a, target in (aliases or {}).items() if target in emitted]
+    alias_lines = [] if is_en() else ["    %s = %s" % (a, target) for a, target in (aliases or {}).items()
+                                      if target in emitted and valid_set_path(a) == a]
     # Summoner: fill in sets that weren't made using other sets (same approach as the author's SMN_gear.lua)
     if job == "SMN":
         for target, source, why, why_en in (

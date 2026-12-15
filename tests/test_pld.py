@@ -128,7 +128,13 @@ i18n.set_lang("ja")
 p2 = Project.from_json(p1.to_json())
 p2.set_job("PLD")
 check(p2.three_stage and p2.fast_cast == 40, "3 段階とファストキャストを保存して読み直せる")
-check(Project("PLD").set_fast_cast("abc") == 0 and Project("PLD").set_fast_cast(120) == 100, "ファストキャストの値の丸め")
+for invalid in ("abc", 120, -1, "5.5", "52%%"):
+    try:
+        p2.set_fast_cast(invalid)
+    except ValueError:
+        check(p2.fast_cast == 40, "不正な入力で以前の確定値を壊さない")
+    else:
+        check(False, "不正な入力を拒否する")
 
 # Not emitted for jobs other than PLD
 pw = Project("WAR")

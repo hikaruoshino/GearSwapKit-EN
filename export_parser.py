@@ -1,13 +1,9 @@
 # -*- coding: utf-8 -*-
-"""Read the Lua written by GearSwap's export (//gs export).
-
-Two formats are supported:
-  1. Equipped set   : sets.exported = { main="...", head={ name="...", augments={...} }, ... }  (one per slot)
-  2. Inventory list : lines with the same slot name repeat (with "item=" lines mixed in)
-
-The Lua isn't executed; only strings and matching { } are looked at (so files received from others are safe).
-"""
+"""Read GearSwap exports as data without evaluating Lua expressions."""
+import math
 import re
+
+from i18n import L
 
 SLOTS = ['main', 'sub', 'range', 'ammo', 'head', 'neck', 'left_ear', 'right_ear', 'body',
          'hands', 'left_ring', 'right_ring', 'back', 'waist', 'legs', 'feet']
@@ -35,13 +31,247 @@ _ITEM_TABLE = re.compile(r'\{\s*name\s*=')      # one item's table { name="...",
 _NO_EQUALS = re.compile(r'(?:^|[{,])[ \t]*(%s)[ \t]*["\'{]' % _SLOT_NAMES, re.M)
 
 
+class UnsafeValue(ValueError):
+    """An item contains unsupported fields, expressions or syntax."""
+
+
+# Fields used by GearSwap item tables.
+ITEM_FIELDS = ("name", "augments", "augment", "bag", "priority")
+_LUA_ESCAPES = {'a': '\a', 'b': '\b', 'f': '\f', 'n': '\n', 'r': '\r', 't': '\t', 'v': '\v',
+                '\\': '\\', '"': '"', "'": "'", '\n': '\n'}
+_IDENT = re.compile(r'[A-Za-z_][A-Za-z_0-9]*')
+_NUMBER = re.compile(r'-?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?')
+_MAX_DEPTH = 2          # Allow item tables and nested augments.
+
+
+def _has_control(s):
+    return any(ord(ch) < 32 or ord(ch) == 127 for ch in s)
+
+
+def decode_string(text, i):
+    """Decode a quoted Lua string starting at the given offset."""
+    quote = text[i]
+    j = i + 1
+    n = len(text)
+    out = []
+    while j < n:
+        c = text[j]
+        if c == '\\' and j + 1 < n:
+            d = text[j + 1]
+            if '0' <= d <= '9':
+                m = re.match(r'[0-9]{1,3}', text[j + 1:j + 4])
+                v = int(m.group())
+                if v > 127:
+                    raise UnsafeValue(L("数字で書いた文字 (\\%s) は読めません" % m.group(),
+                                        "Numeric escapes (\\%s) can't be read" % m.group()))
+                out.append(chr(v))
+                j += 1 + len(m.group())
+                continue
+            out.append(_LUA_ESCAPES.get(d, d))     # Lua 5.1 removes the backslash on unknown escapes.
+            j += 2
+            continue
+        if c == quote:
+            return ''.join(out), j + 1
+        if c in '\r\n':
+            break                       # a Lua "..." string can't span lines (missing closing quote)
+        out.append(c)
+        j += 1
+    raise ValueError('文字列が閉じていません')
+
+
+def lua_quote(s, quote='"'):
+    """Encode a Lua 5.1 string literal."""
+    out = []
+    for ch in s:
+        if ch == '\\':
+            out.append('\\\\')
+        elif ch == quote:
+            out.append('\\' + quote)
+        elif ord(ch) < 32 or ord(ch) == 127:
+            out.append('\\%03d' % ord(ch))
+        else:
+            out.append(ch)
+    return quote + ''.join(out) + quote
+
+
+class _Table:
+    """Parsed table with named and positional fields."""
+
+    def __init__(self):
+        self.fields = {}
+        self.items = []
+
+
+def _skip_ws(text, i):
+    n = len(text)
+    while i < n and text[i] in ' \t\r\n':
+        i += 1
+    return i
+
+
+def _snippet(text, i):
+    return text[i:i + 20].split('\n')[0]
+
+
+def _parse_value(text, i, depth):
+    """Parse literal strings, numbers, booleans and tables only."""
+    n = len(text)
+    if i >= n:
+        raise ValueError('値がありません')
+    c = text[i]
+    if c in ('"', "'"):
+        return decode_string(text, i)
+    if c == '{':
+        return _parse_table(text, i, depth + 1)
+    if c.isdigit() or c in '-.':
+        m = _NUMBER.match(text, i)
+        if m:
+            end = m.end()
+            if end < n and (text[end].isalnum() or text[end] in '_.'):
+                raise UnsafeValue(L("数の書き方が違います (%s)", "Not a plain number (%s)") % _snippet(text, i))
+            v = float(m.group())
+            if not math.isfinite(v):
+                raise UnsafeValue(L("数が大きすぎます (%s)", "Number too large (%s)") % m.group())
+            if re.fullmatch(r'-?\d+', m.group()):
+                v = int(m.group())
+            return v, end
+    m = _IDENT.match(text, i)
+    if m and m.group() in ('true', 'false'):
+        return m.group() == 'true', m.end()
+    raise UnsafeValue(L("装備のデータ以外の式があります (%s)", "Contains an expression that isn't gear data (%s)")
+                      % _snippet(text, i))
+
+
+def _parse_table(text, i, depth):
+    if depth > _MAX_DEPTH:
+        raise UnsafeValue(L("表の入れ子が深すぎます", "Tables are nested too deeply"))
+    n = len(text)
+    t = _Table()
+    i += 1
+    while True:
+        i = _skip_ws(text, i)
+        if i >= n:
+            raise ValueError('{ } が閉じていません')
+        if text[i] == '}':
+            return t, i + 1
+        key = None
+        m = _IDENT.match(text, i)
+        if m:
+            k = _skip_ws(text, m.end())
+            if k < n and text[k] == '=' and text[k + 1:k + 2] != '=':
+                key = m.group()
+                i = _skip_ws(text, k + 1)
+        elif text[i] == '[' and text[i + 1:i + 2] not in ('[', '='):
+            kval, k = _parse_value(text, _skip_ws(text, i + 1), depth)
+            k = _skip_ws(text, k)
+            if not isinstance(kval, str) or k >= n or text[k] != ']':
+                raise UnsafeValue(L("項目の名前の書き方が違います (%s)", "Unsupported key (%s)") % _snippet(text, i))
+            k = _skip_ws(text, k + 1)
+            if k >= n or text[k] != '=' or text[k + 1:k + 2] == '=':
+                raise UnsafeValue(L("項目の名前の書き方が違います (%s)", "Unsupported key (%s)") % _snippet(text, i))
+            key = kval
+            i = _skip_ws(text, k + 1)
+        value, i = _parse_value(text, i, depth)
+        if key is None:
+            t.items.append(value)
+        else:
+            if key in t.fields:
+                raise UnsafeValue(L("同じ項目 (%s) が 2 つあります", "The field %s appears twice") % key)
+            t.fields[key] = value
+        i = _skip_ws(text, i)
+        if i < n and text[i] in ',;':
+            i += 1
+            continue
+        if i < n and text[i] == '}':
+            continue
+        if i >= n:
+            raise ValueError('{ } が閉じていません')
+        raise UnsafeValue(L("値のあとに式があります (%s)", "Expression after a value (%s)") % _snippet(text, i))
+
+
+def _check_str(value, field):
+    if not isinstance(value, str):
+        raise UnsafeValue(L("%s は文字列で書きます", "%s must be a string") % field)
+    if _has_control(value):
+        raise UnsafeValue(L("%s に改行などの制御文字があります", "%s contains a control character (newline, etc.)") % field)
+    return value
+
+
+def item_spec(value):
+    """Validate a parsed item and its attributes."""
+    if isinstance(value, str):
+        return {"name": _check_str(value, "name")}, False
+    if not isinstance(value, _Table):
+        raise UnsafeValue(L("装備は、名前の文字列か { name=… } の表で書きます", "Gear must be a name string or a { name=… } table"))
+    if value.items:
+        raise UnsafeValue(L("表に、項目の名前の無い値があります", "The table has a value without a field name"))
+    for k in value.fields:
+        if k not in ITEM_FIELDS:
+            raise UnsafeValue(L("使えない項目 (%s) があります。使えるのは %s です", "Unsupported field (%s). Allowed: %s")
+                              % (k, ", ".join(ITEM_FIELDS)))
+    f = value.fields
+    if "name" not in f:
+        raise UnsafeValue(L("装備の名前 (name) がありません", "The gear name (name) is missing"))
+    spec = {"name": _check_str(f["name"], "name")}
+    if "augments" in f:
+        augs = f["augments"]
+        if not isinstance(augs, _Table) or augs.fields:
+            raise UnsafeValue(L("augments は {'…', '…'} の形で書きます", "augments must be a list like {'…', '…'}"))
+        spec["augments"] = [_check_str(a, "augments") for a in augs.items]
+    for k in ("augment", "bag"):
+        if k in f:
+            spec[k] = _check_str(f[k], k)
+    if "priority" in f:
+        p = f["priority"]
+        if isinstance(p, bool) or not isinstance(p, (int, float)):
+            raise UnsafeValue(L("priority は数で書きます", "priority must be a number"))
+        spec["priority"] = p
+    return spec, True
+
+
+def render_item(spec, as_table):
+    """Render validated item data as Lua 5.1."""
+    if not as_table:
+        return lua_quote(spec["name"])
+    parts = ["name=" + lua_quote(spec["name"])]
+    if "augments" in spec:
+        parts.append("augments={%s}" % "".join(lua_quote(a, "'") + "," for a in spec["augments"]))
+    if "augment" in spec:
+        parts.append("augment=" + lua_quote(spec["augment"], "'"))
+    if "bag" in spec:
+        parts.append("bag=" + lua_quote(spec["bag"]))
+    if "priority" in spec:
+        p = spec["priority"]
+        parts.append("priority=" + (str(p) if isinstance(p, int) else repr(float(p))))
+    return "{ " + ", ".join(parts) + "}"      # Use the same table layout as GearSwap exports.
+
+
+def parse_item_raw(raw):
+    """Parse a single exported item, rejecting trailing expressions."""
+    if not isinstance(raw, str):
+        raise UnsafeValue(L("装備の表記が文字列ではありません", "The gear entry isn't a string"))
+    text = strip_comments(raw)
+    i = _skip_ws(text, 0)
+    value, j = _parse_value(text, i, 0)
+    if _skip_ws(text, j) != len(text):
+        raise UnsafeValue(L("装備の値のあとに余分な文字があります (%s)", "Extra text after the gear value (%s)")
+                          % _snippet(text, _skip_ws(text, j)))
+    return item_spec(value)
+
+
 class Item:
-    """One piece of gear. raw is the notation that can be written into Lua as is ("name" or { name=..., augments=... })."""
+    """An item with validated attributes and a read-only Lua representation."""
 
     def __init__(self, slot, name, raw):
+        spec, as_table = parse_item_raw(raw)
         self.slot = slot
-        self.name = name
-        self.raw = raw
+        self.spec = spec
+        self.name = spec["name"]
+        self._raw = render_item(spec, as_table)
+
+    @property
+    def raw(self):
+        return self._raw
 
     def __repr__(self):
         return 'Item(%s, %s)' % (self.slot, self.name)
@@ -51,6 +281,11 @@ class Item:
 
     def __hash__(self):
         return hash((self.slot, self.raw))
+
+
+def item_lua(item):
+    """Return safe Lua for one item."""
+    return render_item(*parse_item_raw(item.raw))
 
 
 def _read_string(text, i):
@@ -92,17 +327,6 @@ def _read_table(text, i):
     raise ValueError('{ } が閉じていません')
 
 
-def _table_name(raw):
-    m = re.search(r'name\s*=\s*', raw)
-    if not m:
-        return ''
-    k = m.end()
-    if k < len(raw) and raw[k] in ('"', "'"):
-        name, _ = _read_string(raw, k)
-        return name
-    return ''
-
-
 def strip_comments(text):
     """Strip Lua comments (-- to end of line, and multi-line --[[ ... ]] / --[==[ ... ]==]). A -- inside a string is kept.
     This way, gear lines commented out by hand-editing an export file aren't read."""
@@ -142,6 +366,7 @@ def _scan(text):
     or a non-slot name with what looks like an item name (lefft_ear="..." etc.)."""
     text = strip_comments(text)
     items, unread = [], []
+    reasons = {}        # Position mapped to the reason for skipping an entry.
     i = 0
     while True:
         m = _KEY.search(text, i)
@@ -162,20 +387,19 @@ def _scan(text):
                     try:
                         _raw, i = _read_table(text, j)
                         continue
-                    except ValueError:
-                        pass
+                    except ValueError as ex:
+                        reasons[m.start()] = str(ex)
             i = j
             continue
         try:
             if text[j] in ('"', "'"):
                 value, nxt = _read_string(text, j)
-                raw = '"%s"' % value.replace('\\', '\\\\').replace('"', '\\"')
                 name = value
             elif text[j] == '{':
-                raw, nxt = _read_table(text, j)
-                if _SLOT_IN_TABLE.search(raw):
+                _raw, nxt = _read_table(text, j)
+                if _SLOT_IN_TABLE.search(_raw):
                     raise ValueError('{ } が閉じていません')   # missing closing brace: it swallowed the next line's slot
-                name = _table_name(raw)
+                name = None
             elif re.match(r'empty\b', text[j:j + 6]):
                 i = j + 5            # sub=empty (GearSwap's "wear nothing") isn't treated as gear
                 continue
@@ -183,7 +407,7 @@ def _scan(text):
                 unread.append(m.start())     # a variable (gear.X etc.) or a typo (ear1== etc.)
                 i = j
                 continue
-            if '=' in name and text[j] != '{':
+            if name is not None and '=' in name:
                 # Item names never contain = (checked against res): a missing closing quote read on into the next item on the same line (compact format).
                 # Skip this item and re-read from just after its opening quote (the next item then reads correctly with its own quotes)
                 unread.append(m.start())
@@ -196,16 +420,27 @@ def _scan(text):
                 break
             i = nl
             continue
-        if not (name or "").strip():
+        end = _skip_ws(text, nxt)
+        if end < len(text) and text[end] not in ",;}" and not _KEY.match(text, end):
+            unread.append(m.start())
+            reasons[m.start()] = L("装備の値に続く式は使えません", "Unexpected expression after gear value")
+            i = nxt
+            continue
+        if name is not None and not name.strip():
             i = nxt          # an empty item such as head="" is not treated as gear
             continue
-        items.append(Item(key, name, raw))
+        try:
+            items.append(Item(key, name, text[j:nxt]))
+        except ValueError as ex:
+            # Keep the reason for rejecting an expression or field.
+            reasons[m.start()] = str(ex)
+            unread.append(m.start())
         i = nxt   # name= and augments= inside the table were already handled when the table was read
     # A missing = (neck"..." / neck "..."): a slot name and a value at the start of a line or right after { or ,
     for m in _NO_EQUALS.finditer(text):
         unread.append(m.start(1))
     unread.sort()
-    return items, unread, text
+    return items, unread, text, reasons
 
 
 def parse_entries(text):
@@ -214,17 +449,29 @@ def parse_entries(text):
     return _scan(text)[0]
 
 
-def unread_lines(text):
-    """Return the lines that look like gear but couldn't be read, as [(line number, line text), ...] (to flag typos made when editing by hand)."""
-    _items, unread, stripped = _scan(text)
+def unread_details(text):
+    """List unreadable gear lines."""
+    _items, unread, stripped, reasons = _scan(text)
     out = []
     for pos in unread:
         no = stripped.count('\n', 0, pos) + 1
         if not out or out[-1][0] != no:
             # The line text runs from the unread slot name to the end of the line (so even a one-line file shows which item it is)
             end = stripped.find('\n', pos)
-            out.append((no, stripped[pos:end if end >= 0 else len(stripped)].strip()))
+            out.append((no, stripped[pos:end if end >= 0 else len(stripped)].strip(), reasons.get(pos)))
+        elif reasons.get(pos) and not out[-1][2]:
+            out[-1] = (out[-1][0], out[-1][1], reasons[pos])
     return out
+
+
+def unread_lines(text):
+    """Return the lines that look like gear but couldn't be read, as [(line number, line text), ...] (to flag typos made when editing by hand)."""
+    return [(no, s) for no, s, _why in unread_details(text)]
+
+
+def rejected_lines(text):
+    """Return entries rejected for unsupported expressions or fields."""
+    return [d for d in unread_details(text) if d[2]]
 
 
 def parse_equipped_set(text):
@@ -258,12 +505,14 @@ def looks_like_inventory(text):
 def read_file(path):
     with open(path, 'rb') as f:
         data = f.read()
-    for enc in ('utf-8-sig', 'cp932'):
+    try:
+        return data.decode('utf-8-sig')
+    except UnicodeDecodeError:
+        # Japanese exports may use CP932. Report invalid input if neither decoding works.
         try:
-            return data.decode(enc)
-        except UnicodeDecodeError:
-            pass
-    return data.decode('utf-8', errors='replace')
+            return data.decode('cp932')
+        except UnicodeDecodeError as ex:
+            raise OSError(L("UTF-8・CP932のどちらでも読めません: ", "Cannot decode as UTF-8 or CP932: ") + str(path) + " (" + str(ex) + ")") from ex
 
 
 def weapon_candidates(inventory, slot, resdb=None):

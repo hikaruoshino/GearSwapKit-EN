@@ -34,7 +34,7 @@ check([n for n, _ in lines] == [5, 6], "= が 2 つの行を 5・6 行目とし�
 check(lines and lines[0][1].startswith("ear1=="), "行の中身を添える (%s)" % lines[:1])
 
 # 2. Nothing is reported for a correct file, aliases, empty items or comments
-ok = ('-- comment ear1=="x"\n'
+ok = ('-- ear1=="x"\n'
       '--[[ a multi-line\n'
       'comment ]]\n'
       'sets.exported={ main="Naegling", head="", ear1="Odnowa Earring +1",\n'
@@ -105,8 +105,9 @@ with tempfile.TemporaryDirectory() as d:
 # 13. Real exports report nothing (no false warnings). Without arguments, the local exports are read
 paths = sys.argv[1:]
 if not paths:
-    import glob
-    paths = glob.glob(os.path.join(HERE, "..", "..", "GearSwap", "data", "export", "Pesan*.lua"))
+    sys.path.insert(0, HERE)
+    import _env
+    paths = [_env.EXPORT_ALL] if os.path.isfile(_env.EXPORT_ALL) else []
 for p in paths:
     u = EP.unread_lines(EP.read_file(p))
     check(u == [], "%s: 何も知らせない (%s)" % (os.path.basename(p), u[:3]))

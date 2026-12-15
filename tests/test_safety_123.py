@@ -1,7 +1,5 @@
 # -*- coding: utf-8 -*-
-"""Tests for the 1.2.3 fixes: export slot aliases and empty items, the English Cure help for Paladin,
-writing the Lua and the work file (a failure midway never empties the current file), and recording unreadable data JSON.
-Run (from GearSwapKit/): python -I tests/test_safety_123.py"""
+"""Regression checks for exports, safe output, backups and work files."""
 import glob
 import os
 import sys
@@ -63,8 +61,8 @@ with tempfile.TemporaryDirectory() as d:
     try:
         pj.write_lua(d)
         check(False, "to_lua が失敗したら write_lua も失敗を返す")
-    except ValueError:
-        pass
+    except ValueError as ex:
+        check(bool(str(ex)), "失敗の理由がある")
     with open(lua, encoding="utf-8") as f:
         check(f.read() == "-- old file\n", "Lua を作る途中で失敗しても、今の PLD.lua は空にならない")
     check(not glob.glob(os.path.join(d, ".gsk_*")), "失敗しても一時ファイルが残らない")
@@ -73,6 +71,9 @@ with tempfile.TemporaryDirectory() as d:
     with open(path, encoding="utf-8") as f:
         check("get_sets" in f.read(), "成功すれば新しい Lua に置き換わる")
     check(backup and os.path.exists(backup), "上書きの前のバックアップが残る")
+    if backup and os.path.exists(backup):
+        with open(backup, encoding="utf-8") as f:
+            check(f.read() == "-- old file\n", "バックアップの中身は、上書きの前のファイル")
     check(not glob.glob(os.path.join(d, ".gsk_*")), "成功しても一時ファイルが残らない")
 
     # atomic_write keeps the requested line ending
@@ -105,6 +106,86 @@ with tempfile.TemporaryDirectory() as d:          # a JSON whose outermost value
         G.__file__ = real_file
         G._DATA_CACHE.pop("bad.json", None)
         G.MISSING_DATA.clear()
+
+# Repeated writes in one second must keep every backup.
+import datetime as _dt
+
+
+class _FixedDT:
+    class datetime:
+        @staticmethod
+        def now():
+            return _dt.datetime(2026, 1, 2, 3, 4, 5)
+
+
+_real_dt = P.datetime
+P.datetime = _FixedDT
+try:
+    with tempfile.TemporaryDirectory() as d:
+        pj = P.Project("WAR")
+        outs = []
+        for n in ("A", "B", "C"):
+            pj.assign("sets.idle", {"head": EP.Item("head", n, '"%s"' % n)})
+            path, _b = pj.write_lua(d)
+            with open(path, encoding="utf-8") as f:
+                outs.append(f.read())
+        baks = sorted(glob.glob(os.path.join(d, "*.bak")))
+        got = set()
+        for b in baks:
+            with open(b, encoding="utf-8") as f:
+                got.add(f.read())
+        check(len(baks) == 2 and got == set(outs[:2]), "同じ秒に 3 回出力すると、1 回目と 2 回目のバックアップが別々に残る (%d 個)" % len(baks))
+finally:
+    P.datetime = _real_dt
+
+# Malformed nested data in work files.
+for content, label in (('{"job": "WAR", "jobs": {"WAR": {"assignments": {"sets.idle": {"head": 5}}}}}', "装備が数"),
+                       ('{"job": "WAR", "jobs": {"WAR": {"assignments": {"sets.idle": ["\\"A\\""]}}}}', "セットが配列"),
+                       ('{"job": "WAR", "jobs": {"WAR": {"buffs": {"sets.buff[\'X\']": [1]}}}}', "バフの行が短い"),
+                       ('{"job": "WAR", "jobs": {"WAR": {"buffs": {"sets.buff[\'X\']": ["a", 1, 2]}}}}', "バフの番号が文字"),
+                       ('{"job": "WAR", "jobs": {"WAR": {"custom": [["sets.idle"], 3]}}}', "追加の行が短い・数"),
+                       ('{"job": "WAR", "jobs": {"WAR": {"weapons": {"main": [{"name": "A"}]}}}}', "武器が辞書"),
+                       ('{"job": "WAR", "jobs": {"WAR": {"ammo": {"physical": ["A"]}}}}', "矢弾が配列"),
+                       ('{"job": "WAR", "jobs": {"WAR": {"three_stage": "yes", "pup_auto": [1], "fast_cast": {"x": 1}}}}', "設定の型")):
+    try:
+        pw = P.Project.from_json(content)
+        check(len(pw.load_warnings) >= 1, "入れ子の型の違い (%s) を警告に残す" % label)
+        pw.set_job("WAR")
+        pw.to_lua()
+    except ValueError as ex:
+        check(bool(str(ex)), "失敗の理由がある")
+    except Exception as ex:
+        check(False, "入れ子の型の違い (%s) で %s が出た" % (label, type(ex).__name__))
+
+# Opening another file while changes are unsaved.
+try:
+    import app as A
+except Exception as ex:          # Skip this check if tkinter is unavailable.
+    A = None
+    sys.stdout.buffer.write(("SKIP: app を読み込めない (%s)\n" % ex).encode("utf-8"))
+if A is not None:
+    with tempfile.TemporaryDirectory() as d:
+        other = os.path.join(d, "BLU_kit.json")
+        pb = P.Project("BLU")
+        pb.assign("sets.idle", {"head": EP.Item("head", "B", '"B"')})
+        with open(other, "w", encoding="utf-8") as f:
+            f.write(pb.to_json())
+        gui = A.App.__new__(A.App)
+        cur = P.Project("WAR")
+        cur.assign("sets.idle", {"head": EP.Item("head", "A", '"A"')})
+        gui.project, gui.project_path, gui.settings = cur, None, {}
+        for name in ("remember_file", "update_resdb", "show_lockstyle", "update_recv_auto_box", "refresh", "say"):
+            setattr(gui, name, lambda *a, **k: None)
+        gui.job_var = gui.weapons_var = type("V", (), {"set": lambda self, v: None})()
+        real = (A.filedialog.askopenfilename, A.messagebox.askyesnocancel)
+        asked = []
+        A.filedialog.askopenfilename = lambda **k: other
+        A.messagebox.askyesnocancel = lambda *a, **k: asked.append(a) or None
+        try:
+            gui.open_project()
+        finally:
+            A.filedialog.askopenfilename, A.messagebox.askyesnocancel = real
+        check(asked and gui.project is cur, "未保存の作業があると、開く前に聞き、キャンセルなら今の作業を残す")
 
 if fails:
     sys.stdout.buffer.write(("FAILED %d 件\n" % len(fails)).encode("utf-8"))

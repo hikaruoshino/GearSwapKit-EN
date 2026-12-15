@@ -30,7 +30,9 @@ from i18n import L
 from project import Project, RECEIVED_KIND, atomic_write
 
 APP_NAME = "GearSwapKit"
-VERSION = "1.4.0"
+# Errors reported while generating Lua
+LUA_ERRORS = (ValueError, TypeError, KeyError, AttributeError, IndexError)
+VERSION = "1.5.0"
 BASE = os.path.dirname(os.path.abspath(sys.argv[0] if "__compiled__" in globals() else __file__))
 _APPDATA = os.environ.get("APPDATA") or os.path.expanduser("~")
 SETTINGS = os.path.join(_APPDATA, "GearSwapKit", "gearswapkit_settings.json")
@@ -106,8 +108,11 @@ def load_settings():
                 data = json.loads(f.read().decode("utf-8"))
             if isinstance(data, dict):
                 return data
-        except (OSError, ValueError):
+            raise ValueError(L("設定は JSON オブジェクトで指定してください。", "Expected a JSON object."))
+        except FileNotFoundError:
             continue
+        except (OSError, ValueError) as ex:
+            messagebox.showwarning(APP_NAME, L("設定を読み込めません。", "Cannot read settings.") + "\n%s\n%s" % (path, ex))
     return {}
 
 
@@ -116,8 +121,8 @@ def save_settings(data):
     try:
         os.makedirs(os.path.dirname(SETTINGS), exist_ok=True)
         atomic_write(SETTINGS, json.dumps(data, ensure_ascii=False, indent=1), newline="\n")
-    except OSError:
-        pass
+    except OSError as ex:
+        messagebox.showwarning(APP_NAME, L("設定を保存できません。", "Cannot save settings.") + "\n%s\n%s" % (SETTINGS, ex))
 
 
 def default_data_dir():
@@ -434,11 +439,11 @@ class AbilityGearPicker:
 
 
 class App:
-    def __init__(self, root):
+    def __init__(self, root, settings=None):
         self.root = root
         root.geometry("1040x700")
         self.project = Project("SMN")
-        self.settings = load_settings()
+        self.settings = load_settings() if settings is None else settings
         remembered = self.settings.get("data_dir", "")
         self.data_dir = tk.StringVar(value=remembered if remembered and os.path.isdir(remembered) else default_data_dir())
         self.job_var = tk.StringVar(value=self.project.job)
@@ -465,7 +470,7 @@ class App:
     def on_close(self):
         """Auto-save the work on close. If the file exists, ask before overwriting; on No, return without closing."""
         if not self.has_unsaved():
-            self.root.destroy()          # nothing has been worked on, so close without saving
+            self.root.destroy()
             return
         path = self.autosave_path()
         if not path:
@@ -476,15 +481,11 @@ class App:
                 return                   # no save location chosen, so return without closing
         elif os.path.exists(path):
             # Already saved (just saved, or opened and unchanged) with identical content: close without asking
-            text = self.project.to_json()
-            try:
-                with open(path, encoding="utf-8") as f:
-                    if f.read() == text:
-                        self.remember_file("last_project", path)
-                        self.root.destroy()
-                        return
-            except (OSError, UnicodeDecodeError):
-                pass                     # if it can't be read, ask as usual
+            # has_unsaved already checked an existing project path.
+            if not self.project_path and self.matches_saved(path):
+                self.remember_file("last_project", path)
+                self.root.destroy()
+                return
             if not messagebox.askyesno(APP_NAME, L("閉じる前に、作業を保存します。\n\n%s\n\nこのファイルはすでにあります。上書きして閉じますか?\n"
                                                    "(いいえを押すと、閉じずに画面に戻ります)",
                                                    "Your work will be saved before closing.\n\n%s\n\nThis file already exists. "
@@ -521,8 +522,8 @@ class App:
         for var, tid in self._traces:
             try:
                 var.trace_remove("write", tid)
-            except tk.TclError:
-                pass
+            except tk.TclError as ex:
+                messagebox.showwarning(APP_NAME, L("画面の入力監視を解除できません。", "Cannot remove input trace.") + "\n%s" % ex)
         self._traces = []
         for w in self.root.winfo_children():
             w.destroy()
@@ -700,7 +701,8 @@ class App:
         fc_row.pack(anchor="w")
         ttk.Label(fc_row, text=L("このセットのファストキャスト (%)", "Fast Cast in this set (%)")).pack(side="left")
         self.fc_var = tk.StringVar(value="0")
-        ttk.Entry(fc_row, textvariable=self.fc_var, width=5).pack(side="left", padx=4)
+        self.fc_entry = ttk.Entry(fc_row, textvariable=self.fc_var, width=5)
+        self.fc_entry.pack(side="left", padx=4)
         self.fc_var.trace_add("write", lambda *a: self.on_fast_cast())
         ttk.Button(fc_row, text=L("装備から計算", "Calculate from gear"), command=self.calc_fast_cast).pack(side="left", padx=(0, 6))
         ttk.Label(fc_row, text=L("(export を割り当てると自動で計算します。ナイトの 3 段階の着替えに使います)",
@@ -812,6 +814,9 @@ class App:
                                             "Fast Cast used to time the landing swap: %d%% (calculate or edit it in the "
                                             "precast (Fast Cast) set; /RDM's trait is added automatically)")
                                      % self.project.fast_cast)
+            if not self.project.fc_confirmed:
+                self.stage_fc_lbl.config(text=L("FC未確定。3段階の着替えには合計の確認が必要です。",
+                                                "Fast Cast unconfirmed. Verify the total for 3-stage swaps."))
             if not self.stage_box.winfo_manager():
                 self.stage_box.pack(anchor="w", pady=(6, 0), before=self.gear_txt)
         else:
@@ -822,7 +827,7 @@ class App:
                 self.fc_var.set(str(self.project.fast_cast))
             finally:
                 self._stage_loading = False
-            self.fc_advice.config(text=FCALC.advice(self.project.fast_cast, self.project.job))
+            self.show_fc_advice()
             if not self.fc_box.winfo_manager():
                 self.fc_box.pack(anchor="w", pady=(6, 0), before=self.gear_txt)
         else:
@@ -867,6 +872,8 @@ class App:
                 skipped = False     # PUP automaton WS sets also swap the main weapon (Xiucoatl etc.)
             if slot in ("main", "sub", "range") and (e["path"].startswith("sets.midcast.Increased") or e["path"] in ("sets.Sleep",) + G.PHALANX_SETS):
                 skipped = False     # Received-buff sets (sword/shield Phalanx received+ etc.) and the wake-from-sleep set swap weapons too (same as keep_for in generator.py)
+            if e["path"] in ("sets.precast.FC", "sets.precast.FC.Cure"):
+                skipped = slot not in self.project.fc_items(e["path"])
             lines.append("%s\t%s%s" % (slot_name(slot), self.item_name(it.name),
                                          L("   ← 武器は出力に含めません", "   ← weapons are left out of the Lua") if skipped else ""))
         text = "\n".join(lines) if lines else L("(まだ装備が割り当てられていません)", "(No gear assigned yet.)")
@@ -1068,17 +1075,25 @@ class App:
                                                "装備の名前の代わりに変数 (gear.… など) を書いた行も読めません。",
                                                "These lines couldn't be read and won't be assigned.\n"
                                                "Check them for typos (a doubled =, a missing quote or brace). "
-                                               "Lines that use a variable (gear.… etc.) instead of an item name can't be read either.") + unread)
+                                               "Lines that use a variable (gear.… etc.) instead of an item name can't be read either.")
+                                   + L("\n装備の表 { … } に使えるのは、name・augments・augment・bag・priority と、文字列・数だけです"
+                                       " (関数の呼び出しなどの式を含む装備は、安全のため読みません)。",
+                                       "\nA gear table { … } may only hold name, augments, augment, bag and priority, with plain "
+                                       "strings and numbers (gear containing expressions such as function calls is skipped for safety).")
+                                   + unread)
         self.remember_file("last_export", path)    # open from the same folder next time
         return items
 
     @staticmethod
     def unread_note(text, limit=5):
         """Turn the unread lines into text to append to a warning ("" if there are none)."""
-        lines = EP.unread_lines(text)
+        lines = EP.unread_details(text)
         if not lines:
             return ""
-        out = ["", ""] + [L("%d 行目: %s", "Line %d: %s") % (no, s[:60]) for no, s in lines[:limit]]
+        # Show entries rejected for unsupported expressions or fields.
+        out = ["", ""] + [L("%d 行目: %s", "Line %d: %s") % (no, s[:60])
+                          + (L("\n    → 読まなかった理由: %s", "\n    → Not read: %s") % why if why else "")
+                          for no, s, why in lines[:limit]]
         if len(lines) > limit:
             out.append(L("ほか %d 行", "and %d more") % (len(lines) - limit))
         return "\n".join(out)
@@ -1161,7 +1176,9 @@ class App:
         self.project.assign(e["path"], items)
         self.refresh(select=e["path"])
         self.say(self.assigned_msg(e["title"], len(items)))
-        if e["path"] == "sets.precast.FC":
+        if e["path"] == "sets.precast.FC.Cure" and self.project.cure_fc_differs:
+            self.say(self.cure_fc_note())
+        if e["path"] == "sets.precast.FC" and self.project.fc_state != "legacy":
             self.calc_fast_cast()       # recalculate the total when the Fast Cast set changes
 
     def ask_inventory(self):
@@ -1188,12 +1205,23 @@ class App:
                                                "Run //gs export all in game and choose the file it creates.\n"
                                                "(A file with only your equipped gear goes in \"Assign export…\".)"))
             return None
+        unread = self.unread_note(text)
+        if unread:
+            messagebox.showwarning(APP_NAME, L("次の行は読み取れないため候補から除きます。引用符、等号、装備の書式を確認してください。",
+                                               "Unreadable entries were skipped. Check quotes, equals signs and gear syntax.") + unread)
         return EP.parse_inventory(text)
 
     def pick_ability_gear(self):
         """Find ability-enhancing gear (Glyphic Horn +1 etc.) in the inventory list, let the user choose, and add it."""
         job = self.project.job
         entries = AG.entries_for_job(job)
+        if AG.LOAD_ERRORS:
+            # Skip malformed ability mappings.
+            messagebox.showwarning(APP_NAME, L("アビリティ強化の装備の対応表 (ability_gear.json) に、形の違うところがありました。"
+                                               "そこは使いません。キットを入れ直してください。\n\n",
+                                               "The job ability gear table (ability_gear.json) has malformed entries, which are "
+                                               "skipped. Please reinstall the kit.\n\n")
+                                   + "\n".join("・" + e[:120] for e in AG.LOAD_ERRORS[:5]))
         if not entries:
             have = L("・", ", ").join(sorted(AG.load().keys()))
             messagebox.showinfo(APP_NAME, L("%s の、アビリティ強化の装備の対応表は、まだありません。\n"
@@ -1295,39 +1323,88 @@ class App:
         if getattr(self, "_stage_loading", False):
             return
         self.project.set_three_stage(self.stage_var.get())
-        if self.stage_var.get() and not self.project.fast_cast:
-            self.calc_fast_cast()       # if it's still 0, fill it in from the Fast Cast set
+        if self.stage_var.get() and self.project.fc_state == "pending":
+            self.calc_fast_cast()
         elif not self.stage_var.get():
             self.say(L("3 段階の着替えを使いません。", "3-stage swap turned off."))
 
     def calc_fast_cast(self):
         """Add up Fast Cast from the gear in the Fast Cast set (sets.precast.FC) and fill it in."""
         self.update_resdb()
-        items = self.project.assignments.get("sets.precast.FC")
+        items = self.project.fc_items()
         if not items:
-            self.say(L("「詠唱の開始 (ファストキャスト)」のセットがまだ無いので、計算できません。ファストキャストを手で入れてください。",
-                       "No precast (Fast Cast) set yet, so there's nothing to calculate. Enter your Fast Cast by hand."))
+            self.say(L("通常の詠唱開始でLuaに出力する装備がないため、計算できません。ファストキャストを手で入れてください。",
+                       "No gear is exported for normal precast. Enter your Fast Cast by hand."))
             return
         res_dir = self.project.resdb.res_dir if self.project.resdb is not None and self.project.resdb.available() else None
-        total, rows, unknown = FCALC.set_fast_cast(res_dir, items)
-        self.project.set_fast_cast(total)
+        legacy = self.project.fast_cast if self.project.fc_state == "legacy" else None
+        try:
+            total, rows, unknown = FCALC.set_fast_cast(res_dir, items)
+            manual = self.project.fc_state == "manual"
+            incomplete = bool(unknown or not res_dir or self.project.cure_fc_differs)
+            if not manual and not (legacy is not None and incomplete):
+                self.project.set_fast_cast(total, "pending" if incomplete else "auto")
+        except (OSError, ValueError) as exc:
+            if self.project.fc_state not in ("manual", "legacy"):
+                self.project.set_fast_cast(0, "pending")
+            self.show_detail()
+            self.say(L("FC計算に失敗しました。", "Fast Cast calculation failed. ") + str(exc))
+            return
         self.show_detail()      # sync the field (precast) and the 3-stage swap display (interruption)
         sep = L("・", ", ")
         detail = sep.join("%s %d" % (self.item_name(n), v) for _s, n, v in rows) or L("該当なし", "none")
-        msg = L("ファストキャストのセットから %d%% と計算して入れました (%s)。",
+        msg = L("装備から計算したFCは %d%% です (%s)。",
                 "Fast Cast from the set: %d%% (%s).") % (total, detail)
         if unknown:
-            msg += L(" 値が分からない装備: %s (必要なら手で足してください)",
-                     " Unknown values: %s (add them by hand if needed)") % sep.join(self.item_name(u) for u in unknown)
+            msg = L("FCの確認分は%d%%です。未確定の装備（%s）は強化値を確認し、合計欄を手で補正してください。",
+                    "Confirmed Fast Cast: %d%%. Check the missing values for %s and edit the total by hand.") % (
+                        total, sep.join(self.item_name(u) for u in unknown))
         if not res_dir:
-            msg += L(" (res が見つからないので、オーグメントの値だけです)", " (res not found, so only augment values were counted)")
+            msg = L("res が見つかりません。装備説明を参照できないため暫定値です。 ",
+                    "Windower res not found. The total excludes stats from item descriptions. ") + msg
+        if self.project.cure_fc_differs:
+            msg += L(" 通常の詠唱開始だけの計算です。ケアルの装備も確認してください。",
+                     " This calculation covers normal precast only. Check Cure gear too.")
+        if legacy is not None:
+            msg += L(" 旧版の値は%d%%です。補正が必要な場合は合計を入力してください。",
+                     " Previous value: %d%%. Enter the corrected total if needed.") % legacy
+        if manual:
+            msg += L(" 手入力の合計%d%%を維持しました。", " Kept the manual total of %d%%.") % self.project.fast_cast
         self.say(msg)
+
+    def show_fc_advice(self):
+        if self.project.fc_state == "legacy":
+            note = L("旧版の値は未確定です。「装備から計算」で更新します。以前の補正を使う場合は合計を入力し直してください。",
+                     "Unconfirmed old value. Calculate from gear to update it, or re-enter your corrected total to keep it.")
+        elif self.project.fc_state == "pending":
+            note = L("未確定。再計算するか、確認した合計を入力してください。",
+                     "Unconfirmed. Recalculate or enter the verified total.")
+        else:
+            note = L("手入力の合計。", "Manual total. ") if self.project.fc_state == "manual" else ""
+            note += FCALC.advice(self.project.fast_cast, self.project.job)
+        if self.project.cure_fc_differs:
+            note = self.cure_fc_note() + (" " + note if self.project.fc_state != "pending" else "")
+        self.fc_advice.config(text=note)
+
+    def cure_fc_note(self):
+        return L("ケアルと通常の詠唱開始装備が異なります。3段階のFCは全魔法共通です。共通で使える合計を確認して手入力するか、装備をそろえて再計算してください。",
+                 "Cure and normal precast gear differ. The 3-stage swap uses one Fast Cast total for all spells. Enter a verified common total or match the gear and recalculate.")
 
     def on_fast_cast(self):
         if getattr(self, "_stage_loading", False):
             return
-        self.project.set_fast_cast(self.fc_var.get())
-        self.fc_advice.config(text=FCALC.advice(self.project.fast_cast, self.project.job))
+        text = self.fc_var.get().strip()
+        try:
+            if not text:
+                self.project.set_fast_cast(0, "pending")
+            else:
+                value = self.project.set_fast_cast(text)
+                if self.fc_var.get() != str(value):
+                    self.fc_var.set(str(value))
+        except ValueError as ex:
+            self.fc_var.set(str(self.project.fast_cast))
+            self.say(str(ex))
+        self.show_fc_advice()
 
     def ws_label(self, en):
         """Turn a WS's English name into "Japanese name (English name)" (English name alone without res, and in English mode)."""
@@ -1382,13 +1459,18 @@ class App:
 
     # --- Output ---
     def preview(self):
+        self.update_resdb()     # so the WS type (where its set goes) can be looked up in res even right after "Open work"
+        try:
+            lua = self.project.to_lua()
+        except LUA_ERRORS as ex:
+            messagebox.showerror(APP_NAME, L("Lua を作れませんでした。\n%s", "Couldn't build the Lua.\n%s") % ex)
+            return
         win = tk.Toplevel(self.root)
         win.title(L("出力する Lua の確認", "Preview Lua"))
         win.geometry("860x620")
         txt = tk.Text(win, wrap="none")
         txt.pack(fill="both", expand=True)
-        self.update_resdb()     # so the WS type (where its set goes) can be looked up in res even right after "Open work"
-        txt.insert("1.0", self.project.to_lua())
+        txt.insert("1.0", lua)
         txt.config(state="disabled")
 
     def make_lua(self):
@@ -1400,17 +1482,11 @@ class App:
         if not d or not os.path.isdir(d):
             messagebox.showwarning(APP_NAME, L("GearSwap の data フォルダーを選んでください。", "Please choose your GearSwap data folder."))
             return
-        if self.project.job == "PLD" and self.project.three_stage and not self.project.fast_cast:
-            # With Fast Cast at 0, the spell finishes before the landing gear goes on (Cure gear never gets worn)
-            if not messagebox.askyesno(APP_NAME, L("3 段階の着替えを使いますが、ファストキャストが 0% のままです。\n"
-                                                   "このままだと、着弾の装備 (ケアルなど) に替える前に詠唱が終わってしまいます。\n\n"
-                                                   "「詠唱の開始 (ファストキャスト)」の「装備から計算」で入れてから作るのがおすすめです。\n"
-                                                   "このまま作りますか?",
-                                                   "3-stage swap is on, but Fast Cast is still 0%.\n"
-                                                   "Spells will finish before the landing gear (Cure etc.) goes on.\n\n"
-                                                   "We recommend setting it with \"Calculate from gear\" in the precast (Fast Cast) set first.\n"
-                                                   "Make the Lua anyway?")):
-                return
+        if self.project.job == "PLD" and self.project.three_stage and not self.project.fc_confirmed:
+            messagebox.showwarning(APP_NAME, self.cure_fc_note() if self.project.cure_fc_differs else
+                                   L("FCが未確定です。再計算するか、確認した合計を入力してください。",
+                                     "Fast Cast unconfirmed. Recalculate or enter the verified total."))
+            return
         found = conflicts.find_conflicts(d, self.project.job)
         if found:
             lines = ["\n".join("・%s\n    %s" % (p, why) for p, why in found)]
@@ -1430,6 +1506,11 @@ class App:
             path, backup = self.project.write_lua(d)
         except OSError as ex:
             messagebox.showerror(APP_NAME, L("書き込めませんでした。\n%s", "Couldn't write the file.\n%s") % ex)
+            return
+        except LUA_ERRORS as ex:
+            # The target file is unchanged if validation fails.
+            messagebox.showerror(APP_NAME, L("Lua を作れませんでした (今のファイルは変えていません)。\n%s",
+                                             "Couldn't build the Lua (your current file was not changed).\n%s") % ex)
             return
         msg = L("作りました。\n%s", "Done.\n%s") % path
         if backup:
@@ -1452,6 +1533,9 @@ class App:
                       "\n\nWarning: some of the kit's data files couldn't be read, so the mappings that use them "
                       "(pet moves, Blue Magic types) are not in the file. Please reinstall the kit.\n・")
                     + "\n・".join(sorted(G.MISSING_DATA)))
+            details = [e for n in sorted(G.DATA_ERRORS) for e in ["%s: %s" % (n, x) for x in G.DATA_ERRORS[n]]]
+            if details:
+                msg += "\n" + "\n".join("  " + x for x in details[:5])
         if G.MISSING_DATA or impact:
             messagebox.showwarning(APP_NAME, msg)
         else:
@@ -1473,15 +1557,19 @@ class App:
             self.remember_file("last_project", path)
             self.say(L("作業を保存しました。", "Work saved."))
 
+    def matches_saved(self, path):
+        try:
+            with open(path, encoding="utf-8") as f:
+                return f.read() == self.project.to_json()
+        except (OSError, UnicodeDecodeError) as ex:
+            messagebox.showwarning(APP_NAME, L("保存済みの作業と比較できません。", "Cannot compare saved work.") + "\n%s\n%s" % (path, ex))
+            return False
+
     def has_unsaved(self):
         """Compare saved projects including cleared selections. Check new projects for changes from defaults."""
         path = self.project_path
         if path and os.path.isfile(path):
-            try:
-                with open(path, encoding="utf-8") as f:
-                    return f.read() != self.project.to_json()
-            except (OSError, UnicodeDecodeError):
-                return True
+            return not self.matches_saved(path)
         return any(self.project.has_changes(j) for j in C.ALL_JOBS)
 
     def save_current(self):
@@ -1502,19 +1590,51 @@ class App:
         return True
 
     def open_project(self):
+        """Validate the selected project before prompting to save current work."""
         path = filedialog.askopenfilename(title=L("作業を開く", "Open work"), filetypes=[("JSON", "*.json")])
-        if path:
-            self.load_project_file(path)
+        if not path:
+            return
+        pr = self.read_project_file(path)
+        if pr is None:
+            return
+        if self.has_unsaved():
+            ans = messagebox.askyesnocancel(APP_NAME, L("今の作業に、保存していない変更があります。\n"
+                                                        "別の作業を開く前に、保存しますか?\n\n"
+                                                        "はい: 保存してから開く / いいえ: 保存せずに開く / キャンセル: 開かない",
+                                                        "Your current work has unsaved changes.\n"
+                                                        "Save it before opening another one?\n\n"
+                                                        "Yes: save, then open / No: open without saving / Cancel: don't open"))
+            if ans is None:
+                return
+            if ans and not self.save_current():
+                return                   # Stay in the current project if saving failed or was cancelled.
+            if ans:
+                pr = self.read_project_file(path)
+                if pr is None:
+                    return
+        self.apply_project(pr, path)
 
-    def load_project_file(self, path, quiet=False):
-        """Load a work file and show it. With quiet, read failures aren't reported (auto-open at launch). Returns whether it opened."""
+    def read_project_file(self, path, quiet=False):
+        """Return the validated project, or report the error and return None."""
         try:
             with open(path, encoding="utf-8") as f:
-                self.project = Project.from_json(f.read())
+                return Project.from_json(f.read())
         except Exception as ex:      # report instead of crashing even on JSON of a different shape (from another tool, or hand-edited)
             if not quiet:
                 messagebox.showerror(APP_NAME, L("作業のファイルとして読めませんでした。\n%s", "Couldn't read this as a work file.\n%s") % ex)
+            return None
+
+    def load_project_file(self, path, quiet=False):
+        """Load a work file and show it. With quiet, read failures aren't reported (auto-open at launch). Returns whether it opened."""
+        pr = self.read_project_file(path, quiet)
+        if pr is None:
             return False
+        self.apply_project(pr, path, quiet)
+        return True
+
+    def apply_project(self, pr, path, quiet=False):
+        """Display the project and any warnings from loading it."""
+        self.project = pr
         self.project_path = path
         self.remember_file("last_project", path)
         self.job_var.set(self.project.job)
@@ -1525,7 +1645,16 @@ class App:
         self.update_recv_auto_box()
         self.refresh()
         self.say(L("作業を開きました。", "Work opened. ") + ("" if not quiet else L("(前回の作業: %s)", "(last session: %s)") % path))
-        return True
+        warns = pr.load_warnings
+        if warns:
+            # Report skipped data even when reopening the last project.
+            note = "\n".join("・" + w[:120] for w in warns[:8])
+            if len(warns) > 8:
+                note += "\n" + L("ほか %d 件", "and %d more") % (len(warns) - 8)
+            messagebox.showwarning(APP_NAME, L("作業のファイルの次の項目は、形が正しくないか、装備のデータ以外の式を含むので、"
+                                               "読みませんでした (安全のため)。\n%s\n\n%s",
+                                               "These entries in the work file were skipped because they are malformed or "
+                                               "contain expressions that aren't gear data (for safety).\n%s\n\n%s") % (path, note))
 
 
 def main():
@@ -1535,8 +1664,8 @@ def main():
     if os.path.exists(icon):
         try:
             root.iconbitmap(default=icon)  # default= also applies it to windows opened later (language picker, lists, etc.)
-        except tk.TclError:
-            pass
+        except tk.TclError as ex:
+            messagebox.showwarning(APP_NAME, L("アイコンを読み込めません。", "Cannot load icon.") + "\n%s\n%s" % (icon, ex))
     settings = load_settings()
     code = settings.get("lang")
     if code not in i18n.LANGS:
@@ -1547,7 +1676,7 @@ def main():
         save_settings(settings)
         root.deiconify()
     i18n.set_lang(code)
-    App(root)
+    App(root, settings)
     root.mainloop()
 
 
