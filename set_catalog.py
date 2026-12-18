@@ -457,7 +457,7 @@ EXTRA_ENTRIES += [
     (("GEO",), dict(path="sets.idle.Luopan", title="待機 (羅盤がいるとき)", verified=False,
                     help="羅盤を出している間の待機の装備。羅盤の被ダメージ軽減・羅盤のリジェネなどを入れます。羅盤がいないときは、上の「待機」の装備になります。")),
     (("GEO",), dict(path="sets.midcast.Entrust", title="エントラスト中のインデ", verified=False,
-                    help="エントラストを使ったあと、ほかの人にインデ魔法をかける間の装備。インデの効果時間アップなどを入れます。")),
+                    help="インデの詠唱中に装備を選ぶ時点 (midcast) でエントラストが有効なら、風水魔法の共通装備、魔法別の装備の順に重ね、最後にここで指定した部位を優先します。判定はサーバーから結果が届く前です。発動時の装備は「技ごとの追加」の「ジョブアビリティ」で設定します。")),
 ]
 # Impact can only be cast while wearing Twilight Cloak (body); the jobs are the levels of res/spells.lua id=503.
 # Not layered on the normal Fast Cast set (its head piece would clash with the cloak, which covers the head too).
@@ -653,7 +653,7 @@ _EN = {
     "sets.midcast.BlueBuff": ("Blue Magic (buffs)", "Gear worn while casting buffing blue spells (Cocoon, Erratic Flutter, etc.): Blue Magic skill, duration."),
     "sets.midcast.BlueHealing": ("Blue Magic (healing)", "Gear worn while casting healing blue spells (Magic Fruit, White Wind, etc.): Cure potency, MND, VIT."),
     "sets.idle.Luopan": ("Idle (luopan out)", "Idle gear while you have a luopan out: luopan damage taken -, luopan Regen and the like. Without a luopan, the regular Idle set is used."),
-    "sets.midcast.Entrust": ("Indi spell under Entrust", "Gear worn while you cast an Indi spell on someone else after Entrust: Indi duration + and the like."),
+    "sets.midcast.Entrust": ("Indi spell under Entrust", "GearSwap checks Entrust at Indi midcast, before the server reports the result. If active, it applies Geomancy gear first, then per-spell gear, then the slots you set here. For activation gear, use Add per skill → Job ability."),
     "sets.midcast.March": ("Song (March)", "Gear worn while singing Marchs: March effect +, Singing skill."),
     "sets.midcast.Minuet": ("Song (Minuet)", "Gear worn while singing Minuets: Minuet effect +."),
     "sets.midcast.Madrigal": ("Song (Madrigal)", "Gear worn while singing Madrigals: Madrigal effect +."),

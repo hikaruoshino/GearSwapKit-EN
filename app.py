@@ -32,7 +32,7 @@ from project import Project, RECEIVED_KIND, atomic_write
 APP_NAME = "GearSwapKit"
 # Errors reported while generating Lua
 LUA_ERRORS = (ValueError, TypeError, KeyError, AttributeError, IndexError)
-VERSION = "1.5.1"
+VERSION = "1.5.2"
 BASE = os.path.dirname(os.path.abspath(sys.argv[0] if "__compiled__" in globals() else __file__))
 _APPDATA = os.environ.get("APPDATA") or os.path.expanduser("~")
 SETTINGS = os.path.join(_APPDATA, "GearSwapKit", "gearswapkit_settings.json")
@@ -1123,6 +1123,12 @@ class App:
                     messagebox.showinfo(APP_NAME, L("その名前は、Windower の res に見つかりませんでした。\nドロップダウンから選んでください。",
                                                     "That name wasn't found in Windower's res.\nPlease pick from the dropdown."))
                 return
+        path = self.project.path_for(kind, en)
+        if self.project.is_entrust_key(path):
+            messagebox.showwarning(APP_NAME, L(
+                "Entrust は「エントラスト中のインデ」のセット名です。発動時の装備は「ジョブアビリティ」でエントラストを選んでください。",
+                "Entrust is reserved for Indi spells under Entrust. For activation gear, select Entrust under Job ability."))
+            return
         if i18n.is_en():
             shown = en
         else:
@@ -1131,7 +1137,6 @@ class App:
                                         "Choose the //gs export file with your gear for \"%s\"") % shown)
         if items is None:
             return
-        path = self.project.path_for(kind, en)
         if kind == RECEIVED_KIND and en == "IncreasedPhalanx":
             self.project.set_received_auto(en, self.recv_auto_var.get())
         self.project.add_pair(kind, en, ja)      # no-op if it already exists (the gear is replaced below)
@@ -1465,6 +1470,8 @@ class App:
         except LUA_ERRORS as ex:
             messagebox.showerror(APP_NAME, L("Lua を作れませんでした。\n%s", "Couldn't build the Lua.\n%s") % ex)
             return
+        if self.project.alias_warnings:
+            messagebox.showwarning(APP_NAME, "\n".join(self.project.alias_warnings))
         win = tk.Toplevel(self.root)
         win.title(L("出力する Lua の確認", "Preview Lua"))
         win.geometry("860x620")
@@ -1536,7 +1543,9 @@ class App:
             details = [e for n in sorted(G.DATA_ERRORS) for e in ["%s: %s" % (n, x) for x in G.DATA_ERRORS[n]]]
             if details:
                 msg += "\n" + "\n".join("  " + x for x in details[:5])
-        if G.MISSING_DATA or impact:
+        if self.project.alias_warnings:
+            msg += "\n\n" + "\n".join(self.project.alias_warnings)
+        if G.MISSING_DATA or impact or self.project.alias_warnings:
             messagebox.showwarning(APP_NAME, msg)
         else:
             messagebox.showinfo(APP_NAME, msg)

@@ -187,7 +187,7 @@ def weapon_names(items):
     return names
 
 
-def weapon_blocks(weapons):
+def weapon_blocks(weapons, job=None):
     """Lua for weapon cycling. Returns (lines for the top of the file, lines inside user_setup). Empty if there are no weapons."""
     active = [(slot, field, label) for slot, field, label in WEAPON_STATES if weapons and weapons.get(slot)]
     if not active:
@@ -214,6 +214,10 @@ def weapon_blocks(weapons):
         "",
         "local function equip_weapon(slot, name)",
         "    local item = weapon_items[slot] and weapon_items[slot][name]",
+        *(["    if item and emergency_weapons[slot] then",
+           "        emergency_weapons[slot].choice = item",
+           "        return",
+           "    end"] if job == "GEO" else []),
         "    if item then equip({[slot] = item}) end",
         "end",
         "",
@@ -314,7 +318,7 @@ def overlay_blocks(buffs, emitted, job=None, toggles=(), dual=(), status=(), low
         return top, [], _cast_reg(casts)
     if low_hp:
         top += [L("local LOW_HP = 30   -- HP がこの % 以下なら sets.LowHp を重ねる", "local LOW_HP = 30   -- layer sets.LowHp at or below this HP %")]
-    if sleep:
+    if sleep and job != "GEO":
         top += [L("-- 睡眠: スリップの装備 (sets.Sleep) で起きる。寝る前の武器を覚えておき、起きたら戻す",
                   "-- Sleep: wake up with slip gear (sets.Sleep). Remember the weapons and put them back on waking"),
                 "local slept_weapons = nil"]
@@ -325,6 +329,65 @@ def overlay_blocks(buffs, emitted, job=None, toggles=(), dual=(), status=(), low
                   "-- Merit trait gear (sets.merit): layered on only when //gs c cycle MeritGear is On%s."
                   % (" and your pet is out" if needs_pet else "")),
                 "local merit_gear = {}"]
+    # For GEO casts, apply emergency gear in the usual order without idle buffs or traits.
+    # Split gear files can add or remove sets. Skip buff changes for empty sets.
+    if job == "GEO":
+        top += ["local function has_emergency_gear(gear)",
+                "    return gear and next(gear) ~= nil",
+                "end",
+                "local function weapon_name(gear, slot)",
+                "    if not gear then return end",
+                "    local item = gear[slot]",
+                "    if slot == 'range' and item == nil then item = gear.ranged end",
+                "    if type(item) == 'table' then return item.name end",
+                "    return item",
+                "end",
+                L("-- 睡眠と死の宣告が重なっても、最初に持ち替える前の武器を部位ごとに一度だけ覚える。",
+                  "-- Save each weapon once, even if Sleep and Doom overlap."),
+                "local function update_emergency_weapons()",
+                "    local asleep = buffactive['Sleep']" + ("" if is_en() else " or buffactive['睡眠']"),
+                "    local doomed = buffactive['Doom']" + ("" if is_en() else " or buffactive['死の宣告']"),
+                "    local restore = {}",
+                "    for _, slot in ipairs({'main', 'sub', 'range'}) do",
+                "        local slip = weapon_name(sets.Sleep, slot)",
+                "        local cursna = weapon_name(sets.midcast.IncreasedCursna, slot)",
+                "        local saved = emergency_weapons[slot]",
+                "        local current = weapon_name(player.equipment, slot)",
+                "        local needed = (asleep and slip) or (doomed and cursna)",
+                "        if not current and (needed or saved) then",
+                L("            add_to_chat(123, '緊急装備の切り替え時に現在の武器を取得できません: '..slot)",
+                  "            add_to_chat(123, 'Cannot read current weapon during emergency swap: '..slot)"),
+                "        elseif saved and current ~= saved.before and current ~= slip and current ~= cursna then",
+                L("            -- すでに別の武器に替えていたら、その手動変更を残す。",
+                  "            -- Keep a newer manual change if the emergency weapon is already off."),
+                "            saved, emergency_weapons[slot] = nil, nil",
+                "        end",
+                "        if needed and not saved then",
+                "            emergency_weapons[slot] = {before = current}",
+                "        elseif not needed and saved then",
+                "            local item = saved.choice or saved.before",
+                "            if current then restore[slot] = item == 'empty' and empty or item end",
+                "            emergency_weapons[slot] = nil",
+                "        end",
+                "    end",
+                "    return restore",
+                "end", ""]
+    emergency = []
+    for en, ja, path, where in status:
+        cond = "buffactive[%s]" % _lua_str(en) + ("" if is_en() else " or buffactive[%s]" % _lua_str(ja))
+        only = " and not melee" if where == "idle" else ""
+        if job == "GEO" and en == "Doom":
+            only += " and has_emergency_gear(sets.midcast.IncreasedCursna)"
+        emergency.append("    if (%s)%s then base = set_combine(base, %s) end" % (cond, only, path))
+    if low_hp:
+        emergency.append("    if player and player.hpp and player.hpp <= LOW_HP then base = set_combine(base, sets.LowHp) end")
+    if sleep:
+        sleep_guard = " and has_emergency_gear(sets.Sleep)" if job == "GEO" else ""
+        emergency.append("    if (buffactive['Sleep']%s)%s then base = set_combine(base, sets.Sleep) end"
+                         % ("" if is_en() else " or buffactive['睡眠']", sleep_guard))
+    if job == "GEO" and emergency:
+        top += ["local function apply_emergency(base)"] + emergency + ["    return base", "end", ""]
+        emergency = ["    base = apply_emergency(base)"]
     top += ["local function apply_overlay(base, melee)"]
     if active:
         top += ["    for _, b in ipairs(buff_gear) do",
@@ -341,14 +404,7 @@ def overlay_blocks(buffs, emitted, job=None, toggles=(), dual=(), status=(), low
             top += ["    base = set_combine(base, %s)" % path + ("" if is_en() else "   -- %s" % desc)]
         else:
             top += ["    if state.%s and state.%s.value%s then base = set_combine(base, %s) end" % (field, field, cond, path)]
-    for en, ja, path, where in status:
-        cond = "buffactive[%s]" % _lua_str(en) + ("" if is_en() else " or buffactive[%s]" % _lua_str(ja))
-        only = " and not melee" if where == "idle" else ""
-        top += ["    if (%s)%s then base = set_combine(base, %s) end" % (cond, only, path)]
-    if low_hp:
-        top += ["    if player and player.hpp and player.hpp <= LOW_HP then base = set_combine(base, sets.LowHp) end"]
-    if sleep:
-        top += ["    if (buffactive['Sleep']%s) then base = set_combine(base, sets.Sleep) end" % ("" if is_en() else " or buffactive['睡眠']")]
+    top += emergency
     if dual:
         top += [L("    -- 二刀流: サポジョブに合わせて、戦闘中の装備に重ねる (サポ忍 = sets.engaged.dual11・サポ踊 = sets.engaged.dual21)",
                   "    -- Dual wield: layered over engaged gear by subjob (/NIN = sets.engaged.dual11, /DNC = sets.engaged.dual21)")]
@@ -371,8 +427,25 @@ def overlay_blocks(buffs, emitted, job=None, toggles=(), dual=(), status=(), low
         top += [L("-- 強化・状態が付いたとき・切れたときに、装備を着替え直します", "-- Re-equip when a buff or status is gained or lost"),
                 "function job_buff_change(buff, gain, eventArgs)",
                 "    local name = tostring(buff):lower()"]
-        if sleep:
-            top += ["    if name == 'sleep'%s then" % ("" if is_en() else " or name == '睡眠'"),
+        if job == "GEO":
+            top += ["    local sleep = (name == 'sleep'%s) and has_emergency_gear(sets.Sleep)" % ("" if is_en() else " or name == '睡眠'"),
+                    "    local doom = (name == 'doom'%s) and has_emergency_gear(sets.midcast.IncreasedCursna)" % ("" if is_en() else " or name == '死の宣告'"),
+                    "    if sleep or doom then",
+                    "        local restore = update_emergency_weapons()",
+                    "        local indi = current_entrust_gear()",
+                    "        if sleep and gain then",
+                    "            equip(restore, sets.Sleep)",
+                    "        elseif indi then",
+                    "            equip(restore, apply_emergency(indi))",
+                    "        else",
+                    "            if next(restore) then equip(restore) end",
+                    "            handle_equipping_gear(player.status)",
+                    "        end",
+                    "        return",
+                    "    end"]
+        elif sleep:
+            cond = "name == 'sleep'" + ("" if is_en() else " or name == '睡眠'")
+            top += ["    if %s then" % cond,
                     "        if gain then",
                     "            slept_weapons = {main = player.equipment.main, sub = player.equipment.sub, range = player.equipment.range}",
                     "            equip(sets.Sleep)",
@@ -386,8 +459,10 @@ def overlay_blocks(buffs, emitted, job=None, toggles=(), dual=(), status=(), low
                     "        return",
                     "    end"]
         for en, ja in watch:
-            top += ["    if name == %s%s then handle_equipping_gear(player.status) return end"
-                    % (_lua_str(en.lower()), "" if is_en() else " or name == %s" % _lua_str(ja))]
+            if job == "GEO" and en == "Doom":
+                continue
+            cond = "name == %s%s" % (_lua_str(en.lower()), "" if is_en() else " or name == %s" % _lua_str(ja))
+            top += ["    if %s then handle_equipping_gear(player.status) return end" % cond]
         if active:
             top += ["    for _, b in ipairs(buff_gear) do",
                     "        if name == b[2]:lower() or name == b[3]:lower() then",
@@ -444,7 +519,7 @@ def _cast_reg(casts):
 import set_catalog as _SC
 
 
-def received_blocks(emitted, manual=(), weapons=False):
+def received_blocks(emitted, manual=(), weapons=False, job=None):
     """Lua for received-buff gear (sets.midcast.IncreasedPhalanx / IncreasedProtect / IncreasedShell).
     Returns (top-of-file lines, end-of-init_gear_sets lines, lines in job_post_midcast,
             lines in job_self_command, lines in job_post_aftercast). Empty if there are no sets.
@@ -536,9 +611,16 @@ def received_blocks(emitted, manual=(), weapons=False):
     mid = [L("    -- 自分で自分に唱えるときは、詠唱中に受ける強化の装備を着る",
              "    -- When casting on yourself, wear the received-buff gear in midcast"),
            "    if spell and received_sets[spell.id] and spell.target and spell.target.type == 'SELF' then"]
-    save = "received_weapons = received_weapons or {main = player.equipment.main, sub = player.equipment.sub, range = player.equipment.range}"
+    slots = "{main = player.equipment.main, sub = player.equipment.sub, range = player.equipment.range}"
+    save = ["        received_weapons = received_weapons or " + slots]
+    if job == "GEO":
+        # When receiving Cursna under Doom, do not save temporary weapons a second time.
+        save = ["        if not received_weapons then",
+                "            received_weapons = " + slots,
+                "            for slot in pairs(emergency_weapons) do received_weapons[slot] = nil end",
+                "        end"]
     if weapons:
-        mid += ["        " + save]
+        mid += save
     mid += ["        equip(sets.midcast[received_sets[spell.id]])",
             "    end"]
     cmds, after = [], []
@@ -547,7 +629,7 @@ def received_blocks(emitted, manual=(), weapons=False):
         cmds = [L("    -- //gs c received_save / received_restore: 受ける強化の装備で持ち替える前の武器を覚える・着直す",
                   "    -- //gs c received_save / received_restore: remember / re-equip the weapons from before the received-buff gear"),
                 "    if cmdParams[1] == 'received_save' then",
-                "        " + save,
+                *save,
                 "        eventArgs.handled = true",
                 "        return",
                 "    end",
@@ -1585,7 +1667,9 @@ def build_lua(job, assignments, include_weapons=False, title=None, aliases=None,
                                     date=datetime.date.today().isoformat(), weapons=weapons_note,
                                     weapon_slots="メイン・サブ・遠隔" if ammo_as_gear(job) else "メイン・サブ・遠隔・矢弾").rstrip('\n'))
     out.append("")
-    weapon_top, weapon_setup, weapon_cmds = weapon_blocks(weapons)
+    if job == "GEO":
+        out.append("local emergency_weapons = {}")
+    weapon_top, weapon_setup, weapon_cmds = weapon_blocks(weapons, job)
     if weapon_top:
         out.extend(weapon_top)
     lock_setup, lock_init, lock_cmds = lockstyle_blocks(lockstyle)
@@ -1636,7 +1720,7 @@ def build_lua(job, assignments, include_weapons=False, title=None, aliases=None,
     # Received buffs: build this first, since it adds commands to job_self_command that remember and re-equip weapons
     recv_weapons = any(p.startswith("sets.midcast.Increased") and set(used[p]) & {"main", "sub", "range"}
                        for p in emitted_paths)
-    recv_top, recv_reg, recv_mid, recv_cmds, recv_after = received_blocks(emitted_paths, received_manual, recv_weapons)
+    recv_top, recv_reg, recv_mid, recv_cmds, recv_after = received_blocks(emitted_paths, received_manual, recv_weapons, job)
     cmds = weapon_cmds + lock_cmds + ammo_cmds + pld["cmds"] + pup["cmds"] + recv_cmds
     if cmds:
         out.append("function job_self_command(cmdParams, eventArgs)")
@@ -1663,10 +1747,17 @@ def build_lua(job, assignments, include_weapons=False, title=None, aliases=None,
                       "    -- Storm spells: wear the Stormsurge feet over fast cast gear"),
                     "    if spellMap == 'Storm' then equip(sets.Stormsurge) end"] if storm else [])
     toggles = pld["toggles"] + [tg for tg in (TH_TOGGLE, KB_TOGGLE) if tg[2] in emitted_paths]
-    status = [s for s in STATUS_OVERLAYS if s[2] in emitted_paths]
+    status = [s for s in STATUS_OVERLAYS if s[2] in emitted_paths or (job == "GEO" and s[0] == "Doom")]
     buff_top, buff_setup, buff_reg = overlay_blocks(buffs, emitted_paths, job, toggles, dual=True, status=status,
-                                                    low_hp="sets.LowHp" in emitted_paths, sleep="sets.Sleep" in emitted_paths,
+                                                    low_hp="sets.LowHp" in emitted_paths, sleep=job == "GEO" or "sets.Sleep" in emitted_paths,
                                                     weapon_cycle=bool(weapon_setup))
+    if job == "GEO":
+        out += ["local use_entrust",
+                "local function current_entrust_gear()",
+                "    if not use_entrust then return end",
+                "    local busy, spell = midaction()",
+                "    return busy and spell and spell.gsk_entrust_indi",
+                "end", ""]
     if buff_top:
         out.extend(buff_top)
     out.extend(ws_blocks(emitted_paths, job))
@@ -1690,14 +1781,99 @@ def build_lua(job, assignments, include_weapons=False, title=None, aliases=None,
               "            equip(sets.midcast['%s'].Other)" % ("Enhancing Magic" if is_en() else "強化魔法"),
               "        end",
               "    end"] if "sets.midcast['強化魔法'].Other" in emitted_paths else [])
-    entrust = ([L("    -- エントラスト中に、ほかの人へインデ魔法をかけるときは、エントラストの装備",
-                   "    -- Indi spell on someone else under Entrust: wear the Entrust set"),
-                 "    if (buffactive['Entrust']%s) and spell.english:sub(1, 5) == 'Indi-' and spell.target.type ~= 'SELF' then"
-                 % ("" if is_en() else " or buffactive['エントラスト']"),
-                 "        equip(sets.midcast.Entrust)",
-                 "    end"] if job == "GEO" and "sets.midcast.Entrust" in emitted_paths else [])
+    entrust = []
+    if job == "GEO":
+        if not is_en():
+            out += [
+                "-- 分割先だけにある英名の装備も、Mote が選ぶ前に同じ行動の日本語名で引けるようにする。",
+                "function job_precast(spell)",
+                "    local en, name = spell.english, spell.name",
+                "    if type(en) ~= 'string' or type(name) ~= 'string' then return end",
+                "    local group",
+                "    if spell.action_type == 'Ability' and en == 'Entrust' and name == 'エントラスト' then",
+                "        group = sets.precast.JA",
+                "    elseif spell.action_type == 'Magic' and en:sub(1, 5) == 'Indi-' and name:find('^インデ') then",
+                "        group = sets.midcast",
+                "    end",
+                "    if group and group[name] == nil and group[en] ~= nil then",
+                "        assert(type(group[en]) == 'table', en .. ' の装備セットの形式が違います')",
+                "        group[name] = group[en]",
+                "    end",
+                "end", ""]
+        out += [
+            "function job_midcast(spell, action, spellMap, eventArgs)",
+            "    if not use_entrust then return end",
+            "    if spell.action_type == 'Ability' and (spell.english or spell.name) == 'Entrust' then",
+            L("        -- Mote が同名のインデ用セットを選ぶのを防ぎ、発動用の precast.JA を維持する。",
+              "        -- Keep precast.JA gear. Mote would otherwise use the Indi set by ability name."),
+            "        eventArgs.handled = true",
+            "    elseif spell.action_type == 'Magic' and (buffactive[584] or buffactive['Entrust']%s) then"
+            % ("" if is_en() else " or buffactive['エントラスト']"),
+            "        local name = spell.english or spell.name",
+            "        assert(type(name) == 'string' and name ~= '', '%s')"
+            % L("エントラスト中の魔法名を取得できません (spell.english / spell.name)",
+                "Missing spell name under Entrust (spell.english / spell.name)"),
+            "        if name:sub(1, 5) == 'Indi-'%s then" % ("" if is_en() else " or name:find('^インデ')"),
+            "            assert(type(sets.midcast.Entrust) == 'table', '%s')"
+            % L("インデ用の sets.midcast.Entrust が見つからないか、形式が違います",
+                "Missing or invalid Indi set (sets.midcast.Entrust)"),
+            "            if not next(sets.midcast.Entrust) then return end",
+            L("            -- 緊急装備を外したときも、この詠唱で選んだ共通・個別・専用装備に戻す。",
+              "            -- Keep this cast's skill, spell and Entrust gear for when emergency gear comes off."),
+            "            local base = sets.midcast['風水魔法']",
+            "            local selected = get_midcast_set(spell, spellMap)",
+            "            if base and selected ~= base then selected = set_combine(base, selected) end",
+            "            spell.gsk_entrust_indi = set_combine(selected, sets.midcast.Entrust)",
+            "            eventArgs.handled = true",
+            "        end",
+            "    end",
+            "end", "",
+            L("-- このインデの詠唱中は、モード・羅盤・戦闘状態が変わっても待機・戦闘装備へ戻さない。",
+              "-- Defer idle and engaged gear changes while this Indi cast is active."),
+            "local function keep_entrust_gear(_, eventArgs)",
+            "    if current_entrust_gear() then eventArgs.handled = true end",
+            "end",
+            "job_handle_equipping_gear = job_handle_equipping_gear or keep_entrust_gear", "",
+            L("-- Mote が今選ぶ装備に、専用セットで替えた武器・矢弾の不足分だけを補う。",
+              "-- Fill only missing weapon and ammo slots changed by Entrust in the set Mote selects now."),
+            "function job_aftercast(spell, action, spellMap, eventArgs)",
+            "    local cast = (_global and _global.spell) or spell",
+            "    if not cast.gsk_entrust_indi or pet_midaction() or job_handle_equipping_gear ~= keep_entrust_gear then return end",
+            "    local gear = sets.midcast.Entrust",
+            "    local cast_range = gear.range or gear.ranged",
+            "    if not (gear.main or gear.sub or cast_range or gear.ammo) then return end",
+            "    local base, selected",
+            "    if player.status == 'Idle' and player.hp > 0 then",
+            "        base, selected = sets.idle, get_idle_set()",
+            "    elseif player.status == 'Engaged' then",
+            "        base, selected = sets.engaged, get_melee_set()",
+            "    else return end",
+            "    local base_range = base.range or base.ranged",
+            L("    -- 緊急装備の解除時に、終了した詠唱の武器を着け直さない。",
+              "    -- Do not re-equip casting weapons when the emergency ends."),
+            "    for slot, saved in pairs(emergency_weapons) do",
+            "        if not saved.choice and weapon_name(gear, slot) then",
+            "            saved.choice = slot == 'range' and base_range or base[slot]",
+            "        end",
+            "    end",
+            "    local restore = {}",
+            "    for _, slot in ipairs({'main', 'sub'}) do",
+            "        if gear[slot] ~= nil and selected[slot] == nil then restore[slot] = base[slot] end",
+            "    end",
+            "    local selected_range = selected.range or selected.ranged",
+            "    if cast_range and not selected_range then restore.range = base_range end",
+            L("    -- 別の遠隔が残る場合、通常の矢弾が合うとは限らない。",
+              "    -- The usual ammo may not fit a different ranged weapon."),
+            "    local ranged = selected_range or restore.range or cast_range",
+            "    if gear.ammo ~= nil and selected.ammo == nil and (not ranged or ranged == base_range) then",
+            "        restore.ammo = base.ammo",
+            "    end",
+            "    equip(restore, selected)",
+            "    eventArgs.handled = true",
+            "end", ""]
+        entrust = ["    if spell.gsk_entrust_indi then equip(apply_emergency(spell.gsk_entrust_indi)) end"]
     post_mid = ((["    equip_cast_gear('midcast', spell)"] if has_cast else []) + phalanx_mid + recv_mid + pld["post_midcast"] + storm_lines
-                + waist["post_midcast"] + entrust + other)
+                + waist["post_midcast"] + other + entrust)
     post_pre = post_pre + holy
     if brd_songs:
         post_pre += song_pre
@@ -1801,8 +1977,18 @@ def build_lua(job, assignments, include_weapons=False, title=None, aliases=None,
                 emitted.add(target)
         out.extend(lines)
     # Output for the English client doesn't include Japanese-name aliases
-    alias_lines = [] if is_en() else ["    %s = %s" % (a, target) for a, target in (aliases or {}).items()
-                                      if target in emitted and valid_set_path(a) == a]
+    alias_lines = []
+    if not is_en():
+        for a, target in (aliases or {}).items():
+            geo_action = job == "GEO" and (target == "sets.precast.JA['Entrust']" or
+                                           target in used and target.startswith("sets.midcast['Indi-"))
+            if (not geo_action and target not in emitted) or valid_set_path(a) != a:
+                continue
+            if geo_action:
+                # Allow gear in the split file even with weapon output off. Prefer explicit Japanese keys.
+                alias_lines.append("    if %s and %s == nil then %s = %s end" % (target, a, a, target))
+            else:
+                alias_lines.append("    %s = %s" % (a, target))
     # Summoner: fill in sets that weren't made using other sets (same approach as the author's SMN_gear.lua)
     if job == "SMN":
         for target, source, why, why_en in (
@@ -1815,8 +2001,10 @@ def build_lua(job, assignments, include_weapons=False, title=None, aliases=None,
             if source in emitted and target not in emitted:
                 alias_lines.append("    %s = %s   -- %s" % (target, source, L(why, why_en)))
     # Geomancer: idle with a luopan out (Mote checks sets.idle.Pet when a pet is present)
-    if job == "GEO" and "sets.idle.Luopan" in emitted and "sets.idle.Pet" not in emitted:
-        alias_lines.append("    sets.idle.Pet = sets.idle.Luopan   -- %s" % L("羅盤がいるときの待機", "idle with a luopan out"))
+    if job == "GEO" and "sets.idle.Pet" not in emitted:
+        guard = "" if "sets.idle.Luopan" in emitted else "use_entrust and "
+        alias_lines.append("    if %ssets.idle and sets.idle.Luopan and sets.idle.Pet == nil then sets.idle.Pet = sets.idle.Luopan end"
+                           "   -- %s" % (guard, L("羅盤がいるときの待機", "idle with a luopan out")))
     # Aspir: the modified Mote that uses Japanese names puts it in the same family as Drain (Drain); stock Mote looks it up as Aspir
     if "sets.midcast.Drain" in emitted and "sets.midcast.Aspir" not in emitted:
         alias_lines.append("    sets.midcast.Aspir = sets.midcast.Drain   -- %s" % L("アスピルも、ドレインの装備で唱える",
@@ -1829,6 +2017,12 @@ def build_lua(job, assignments, include_weapons=False, title=None, aliases=None,
     # Registrations that run after the gear sets are built. Not placed in init_gear_sets
     # (if init_gear_sets is copied into JOB_gear.lua, it can't see this file's locals (buff_gear etc.) and errors out)
     post = []
+    if job == "GEO":
+        # Detect missing sets at cast time and pick up sets defined only in the split file.
+        post.append("    use_entrust = " + ("true" if "sets.midcast.Entrust" in emitted else "sets.midcast.Entrust ~= nil"))
+        for path in ("sets.Sleep", "sets.midcast.IncreasedCursna"):
+            message = L("%s の装備セットの形式が違います", "Invalid gear set: %s") % path
+            post.append("    assert(%s == nil or type(%s) == 'table', '%s')" % (path, path, message))
     if alias_lines:
         post.append(L("    -- 日本語名の別名 (標準の Mote-Include は英語名で、日本語名で探す改造版は日本語名で、セットを探します)",
                       "    -- Fallback sets"))

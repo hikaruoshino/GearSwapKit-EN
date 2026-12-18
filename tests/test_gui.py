@@ -542,6 +542,61 @@ check(any("Triple Shot active" in r["title"] for r in gui._rows.values()), "英�
 check(A.slot_name("head") == "Head", "部位名が英語になる")
 gui.lockstyle_var.set("78")
 check(gui.project.lockstyle == 78, "作り直したあとも、欄の変更が作業内容に入る")
+
+# Typing a spell name must not replace the Indi set. The ability of the same name is valid.
+gui.data_dir.set(ENV.GS_DATA)
+gui.job_var.set("GEO")
+gui.on_job()
+gui.project.assign("sets.midcast.Entrust", EP.parse_equipped_set('sets.exported={main="Gada"}'))
+for language in ("日本語", "English"):
+    gui.lang_var.set(language)
+    gui.on_lang()
+    gui.kind_var.set(A.C.kind_label(2))
+    gui.name_cb.set("Entrust")
+    before = gui.project.to_json()
+    with patch.object(gui, "ask_equipped_set", return_value=None) as ask, patch.object(A.messagebox, "showwarning") as warn:
+        gui.add_with_export()
+        check(not ask.called and warn.called and "Entrust" in warn.call_args.args[1] and gui.project.to_json() == before,
+              language + " warns before assigning a spell named Entrust")
+    gui.kind_var.set(A.C.kind_label(1))
+    gui.name_cb.set("Entrust")
+    with patch.object(gui, "ask_equipped_set", return_value=EP.parse_equipped_set('sets.exported={main="JA"}')):
+        gui.add_with_export()
+    check("sets.precast.JA['Entrust']" in gui.project.assignments and
+          gui.project.assignments["sets.midcast.Entrust"]["main"].name == "Gada", language + " keeps activation and Indi gear separate")
+# Opening English entries saved without res in Japanese must leave names and the file intact.
+previous_project = gui.project
+gui.project = A.Project("GEO")
+gui.data_dir.set("")
+gui.lang_var.set("日本語")
+gui.on_lang()
+for kind, name in ((1, "Entrust"), (2, "Indi-Refresh")):
+    gui.kind_var.set(A.C.kind_label(kind))
+    gui.name_cb.set(name)
+    with patch.object(gui, "ask_equipped_set", return_value=EP.parse_equipped_set('sets.exported={head="Trial"}')):
+        gui.add_with_export()
+check(len(gui.project.custom) == 2 and all(a is None for _, _, a in gui.project.custom), "Save English names without aliases")
+work = Path(A.SETTINGS).with_name("geo-trial.json")
+saved = gui.project.to_json()
+work.write_text(saved, encoding="utf-8")
+gui.data_dir.set(str(work.parent))
+with patch.object(A.R, "guess_res_dir", return_value=None), patch.object(A.messagebox, "showwarning") as warn, \
+        patch.object(A.messagebox, "showinfo") as info, patch.object(A.tk, "Toplevel"), patch.object(A.tk, "Text"):
+    gui.preview()
+    gui.make_lua()
+    check(warn.call_count == 2 and not info.called and all(
+          "Entrust" in call.args[1] and "Indi-Refresh" in call.args[1] for call in warn.call_args_list),
+          "Warn on both preview and output when Japanese names cannot be verified")
+gui.data_dir.set(ENV.GS_DATA)
+check(gui.load_project_file(str(work)), "Reopen a project with English names only")
+lua = gui.project.to_lua()
+check("sets.precast.JA['エントラスト'] = sets.precast.JA['Entrust']" in lua and
+      "sets.midcast['インデリフレシュ'] = sets.midcast['Indi-Refresh']" in lua and
+      gui.project.to_json() == saved and work.read_text(encoding="utf-8") == saved, "Add Japanese aliases only to the output")
+gui.project = previous_project
+gui.project_path = None
+gui.job_var.set("COR")
+gui.on_job()
 gui.lang_var.set("日本語")
 gui.on_lang()
 root.update()

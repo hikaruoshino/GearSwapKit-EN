@@ -8,7 +8,11 @@ local worn = {}
 local function opts() return {options = function(self, ...) self.list = {...}; self.value = ... end} end
 local env = {
     include = function() end, set_language = function() end, send_command = function() end,
-    equip = function(t) for k, v in pairs(t) do worn[k] = v end end,
+    equip = function(...)
+        for i = 1, select('#', ...) do
+            for k, v in pairs((select(i, ...))) do worn[k] = v end
+        end
+    end,
     empty = "empty", buffactive = {}, pet = {isvalid = false},
     M = function(a, b) if type(a) == "table" then return {description = a.description, value = a[1]} end return {value = a, description = b} end,
     state = {IdleMode = opts(), OffenseMode = opts(), HybridMode = opts(), RangedMode = opts(), CastingMode = opts(),
@@ -70,7 +74,9 @@ if job == "GEO" then
     check(S.idle.Pet == S.idle.Luopan, "羅盤がいるときの待機は sets.idle.Pet")
     env.buffactive["Entrust"] = true
     worn = {}
-    env.job_post_midcast({english = "Indi-Fury", target = {type = "PLAYER"}, action_type = "Magic", skill = "Geomancy"}, {}, nil, {})
+    local spell = {english = "Indi-Fury", target = {type = "PLAYER"}, action_type = "Magic", skill = "Geomancy"}
+    env.job_midcast(spell, "midcast", nil, {})
+    env.job_post_midcast(spell, "midcast", nil, {})
     check(worn.head == "エントラスト帽", "エントラスト中のインデで、エントラストの装備")
 end
 
@@ -88,9 +94,13 @@ if S.Sleep then
     env.player.equipment = {main = "元の剣", sub = "元の盾", range = "empty"}
     env.handle_equipping_gear = function() end
     worn = {}
+    -- GearSwap updates buffs and worn gear before reporting a buff change.
+    env.buffactive["Sleep"] = true
     env.job_buff_change("Sleep", true, {})
     check(worn.main == "プライムソード" and worn.head == "フレンジーサリット", "睡眠でスリップの装備 (武器も)")
-    worn = {}
+    env.buffactive["Sleep"] = nil
+    env.player.equipment.main = worn.main
+    worn = job == "GEO" and {sub = env.player.equipment.sub} or {}
     env.job_buff_change("Sleep", false, {})
     check(worn.main == "元の剣" and worn.sub == "元の盾", "起きたら元の武器に戻す")
     env.buffactive["Sleep"] = true

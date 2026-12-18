@@ -148,7 +148,22 @@ The new slots take precedence over existing Double Shot enhancement gear. Leave 
 - Low-HP gear layered on at 30% HP or less (`sets.LowHp`), and a knockback guard toggled with `//gs c toggle KnockBack`.
 
 **Geomancer**
-- Idle with a luopan out (`sets.idle.Luopan`), and Indi gear for when you cast on someone else under Entrust.
+- Use `sets.idle.Luopan` for idle gear while a luopan is out.
+- For gear worn when you **activate Entrust**, choose **Add per skill** → **Job ability** → **Entrust**. Leave it unassigned if you don't need an ability swap. Putting Gada in **Indi spell under Entrust** alone won't equip it when you activate the ability.
+
+For example, to cast with Idris normally and use Gada for Indi spells under Entrust, put your usual weapon in **Idle** and the weapon you want in combat in **Engaged (normal)**. Leave **Weapon cycle (main)** empty and turn on **Include weapons (main / sub / range / ammo) in sets**. A weapon cycle keeps its slot out of the generated sets. Changing weapons resets TP.
+
+Even if you cast Stone between Entrust and an Indi spell, the Indi cast follows this order while Entrust is active.
+
+1. Start casting in **Precast (Fast Cast)** gear.
+2. At midcast, GearSwap checks for Entrust before the server reports the result. It applies **Midcast (Geomancy)** with Idris, then any gear for that specific spell from **Add per skill** → **Spell**, then **Indi spell under Entrust** (`sets.midcast.Entrust`) with Gada. Each set overrides only the slots it lists.
+3. When the cast finishes or is interrupted, GearSwap returns to your current idle or engaged set.
+
+Ordinary Indi casts and Geo spells keep their usual gear selection. If Sleep or Doom temporarily changes a weapon, GearSwap restores it when the effect wears off. If both effects need the same slot, the remaining effect still takes priority.
+
+Set the weapon you want to return to in every idle and combat set you use, including DT and Acc. If Sleep interrupts a cast on an English client, GearSwap may miss the interruption. A set with no weapon specified can then leave the Indi weapon equipped. GearSwapKit checks weapon names and cannot distinguish augments on two copies of the same weapon.
+
+**Upgrading to 1.5.2** — Back up your manual edits first, including `GEO_gear.lua` if you keep sets in a separate file. Use **Make Lua** to regenerate `GEO.lua`. If you use a split file, check the sets in that file too. They still take precedence over the generated sets.
 
 **Dancer**
 - Waltz, Samba, Jig, Step and Flourish I sets.
@@ -171,6 +186,13 @@ From then on, edit your sets in `<JOB>_gear.lua`. While that file exists, gear c
 GearSwap loads extra files after your job Lua and they can override it: `user-globals.lua`, `<Name>-globals.lua`, and `<JOB>_gear.lua` / `<Name>_<JOB>_gear.lua`. If any of those define `init_gear_sets`, the kit's sets won't be used. **Make Lua** warns you when it finds one. New GearSwap users usually don't have these.
 
 ## Changelog
+
+### 1.5.2
+
+- GEO now keeps Entrust activation gear separate from **Indi spell under Entrust**. Activating Entrust alone no longer equips the Indi set. The midcast swap still works after an intervening spell such as Stone.
+- Indi casts under Entrust now use Fast Cast at precast, then Geomancy, per-spell and Entrust gear in that order at midcast. Only the specified slots change. Idle or engaged gear returns afterward. Normal Indi casts and Geo spells keep their usual behavior.
+- Fixed GEO weapon recovery after Sleep and Doom. Back up any hand-edited files and regenerate `GEO.lua` to apply these changes. See the **Geomancer** section for weapon settings and split files.
+- Tested in a simulated GearSwap environment. These GEO changes have not been tested in FFXI on either client.
 
 ### 1.5.1
 

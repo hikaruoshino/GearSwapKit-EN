@@ -181,6 +181,7 @@ class Project:
         self.resdb = None          # res used to look up English names from Japanese ones (works without it)
         self._jobs = {}            # job abbreviation -> JobData
         self.load_warnings = []    # Warnings about skipped entries in a work file.
+        self.alias_warnings = []   # Aliases that could not be added to Japanese output.
 
     # --- Jobs ---
     def _cur(self):
@@ -441,9 +442,14 @@ class Project:
         self.custom.append((path, "%s: %s" % (label, shown), alias))
         return "ok"
 
+    def is_entrust_key(self, path):
+        """Match the reserved GEO Indi key after valid_set_path normalizes quotes."""
+        return self.job == "GEO" and path in (
+            "sets.midcast.Entrust", "sets.midcast['Entrust']", "sets['midcast'].Entrust", "sets['midcast']['Entrust']")
+
     def _listed(self, path):
         """Whether the job's list (set_catalog) already has a set at this path (e.g. Impact's sets.midcast['Impact'])."""
-        return any(e["path"] == path for e in C.sets_for_job(self.job))
+        return self.is_entrust_key(path) or any(e["path"] == path for e in C.sets_for_job(self.job))
 
     def impact_warnings(self):
         """Problems with the Impact sets, reported by "Create Lua": a head piece is assigned, or the body isn't a cloak that can cast Impact."""
@@ -630,6 +636,38 @@ class Project:
             moved.append((path, (path, label, alias)))
         self.custom = [c for _old, c in moved]
 
+    def _geo_aliases(self, aliases, ordered):
+        """Add aliases only to Japanese output for names entered in English without res."""
+        db = self.resdb
+        for path, _label, alias in self.custom:
+            if alias or not ordered.get(path):
+                continue
+            if path == "sets.precast.JA['Entrust']":
+                kind, base = "ja", "sets.precast.JA"
+            elif path.startswith("sets.midcast['Indi-"):
+                kind, base = "magic", "sets.midcast"
+            else:
+                continue
+            name = _key_name(path)
+            if not db or not db.available():
+                self.alias_warnings.append("%s の日本語名を追加できません。Windower の res フォルダーを確認してください。" % name)
+                continue
+            pairs = db.names(kind, name)
+            if len(pairs) != 1 or db.names(kind, pairs[0][1]) != pairs:
+                table = "job_abilities" if kind == "ja" else "spells"
+                self.alias_warnings.append("res/%s.lua で %s の日本語名を特定できないため、英名だけで出力します。" % (table, name))
+                continue
+            en, ja = pairs[0]
+            valid_name = ja == "エントラスト" if kind == "ja" else ja.startswith("インデ") and len(ja) > 3
+            if en != name or "\ufffd" in ja or not valid_name:
+                self.alias_warnings.append("res の名前が %s に対応しないため、英名だけで出力します。" % name)
+                continue
+            target = G.make_key(base, ja)
+            if target in ordered or target in aliases:
+                self.alias_warnings.append("%s の日本語名が既存の %s と重なるため、別名を追加しません。" % (name, target))
+                continue
+            aliases[target] = path
+
     def to_lua(self):
         """Output only the current job's contents."""
         if self.job == "PLD" and self.three_stage and not self.fc_confirmed:
@@ -647,6 +685,9 @@ class Project:
         for e in self.entries():
             if e.get("alias"):
                 aliases[e["alias"]] = e["path"]
+        self.alias_warnings = []
+        if self.job == "GEO" and not is_en():
+            self._geo_aliases(aliases, ordered)
         buffs = [(p, b[0], b[1], b[2], b[3] if len(b) > 3 else "idle", b[4] if len(b) > 4 else "Magic")
                  for p, b in self._cur().buffs.items()]
         return G.build_lua(self.job, ordered, include_weapons=self.include_weapons, aliases=aliases, weapons=self.weapons,
@@ -719,6 +760,7 @@ class Project:
             self._warn(job, L("ジョブの内容", "job data"), L("辞書でないので読みません", "not an object, skipped"))
             return
         bad_path = L("セットのパスの形が正しくありません", "invalid set path")
+        entrust_conflict = L("インデ用の sets.midcast.Entrust と重複", "conflicts with sets.midcast.Entrust for Indi spells")
         keep = self.job
         self.job = job
         try:
@@ -735,11 +777,18 @@ class Project:
                 if path is None:
                     self._warn(job, "custom %r" % (x[0],), bad_path)
                     continue
+                if self.is_entrust_key(path):
+                    # Drop only the conflicting custom entry. Keep the gear like other unused assignments.
+                    self._warn(job, "custom %s" % path, entrust_conflict)
+                    continue
                 alias = x[2] if len(x) >= 3 else None
                 if alias is not None:
                     alias = valid_set_path(alias)
                     if alias is None:
                         self._warn(job, "custom alias %r" % (x[2],), bad_path)
+                    elif self.is_entrust_key(alias):
+                        self._warn(job, "custom alias %s" % alias, entrust_conflict)
+                        alias = None
                 custom.append((path, x[1], alias))
             self.custom = custom
             if job == "BRD" and "dummy_songs" in jd:
